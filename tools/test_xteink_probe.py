@@ -1,6 +1,7 @@
 import unittest
 import struct
-from xteink_probe import MODELS, classify, image, partitions, Probe, GPIO, validate, is_16mib_jedec, prepare_flash
+import hashlib
+from xteink_probe import MODELS, classify, image, partitions, Probe, GPIO, validate, is_16mib_jedec, prepare_flash, ota_plan, valid_ota_entries, switch_connected, bound_encode, bound_decode, factory_identity
 import tempfile
 from pathlib import Path
 
@@ -58,6 +59,62 @@ class ProbeTests(unittest.TestCase):
                 path.write_bytes(raw)
                 with self.assertRaises(ValueError):
                     validate('full', model, path)
+
+    def test_ota_transaction_and_verification(self):
+        model = "X4_PRO"
+        _, chip_id, app1, slot_size = MODELS[model]
+        rows = [(1,2,0x9000,0x5000),(1,0,0xE000,0x2000),(0,0x10,0x10000,slot_size),
+                (0,0x11,app1,slot_size),(1,0x83,0xFD0000,0x14000),(1,3,0xFE4000,0x1C000)]
+        table = (b"".join(struct.pack("<HBBII20x",0x50AA,*row) for row in rows) + b"\xff"*32).ljust(0x1000,b"\xff")
+        img = bytearray(48)
+        img[0], img[1], img[12], img[28], img[47] = 0xE9,1,chip_id,4,0xEF
+        raw = bytearray(b"\xff") * 0x2000
+        offset, seq, sector = ota_plan(raw, 0)
+        self.assertEqual((offset,seq),(0,1))
+        raw[offset:offset+0x1000] = sector
+        class Fake:
+            FLASH_WRITE_SIZE = 0x400
+            def __init__(self):
+                self.data = raw.copy()
+                self.address = None
+                self.corrupt = False
+            def read_flash(self, address, length):
+                if address == 0x8000: return table
+                if address >= app1: return img[address-app1:address-app1+length]
+                return self.data[address-0xE000:address-0xE000+length]
+            def flash_begin(self, size, address):
+                self.address = address
+                self.data[address-0xE000:address-0xE000+size] = b"\xff"*size
+                return size//self.FLASH_WRITE_SIZE
+            def flash_block(self, block, seq):
+                pos = self.address - 0xE000 + seq*self.FLASH_WRITE_SIZE
+                self.data[pos:pos+len(block)] = block
+            def flash_md5sum(self, addr, length):
+                return "bad" if self.corrupt else hashlib.md5(self.read_flash(addr,length)).hexdigest()
+        fake = Fake()
+        switch_connected(fake, model, 1)
+        self.assertEqual(fake.address, 0xF000)
+        self.assertEqual(fake.data[:0x1000], raw[:0x1000])
+        self.assertEqual(max(valid_ota_entries(fake.data))[0], 2)
+        fake.corrupt = True
+        with self.assertRaises(ValueError):
+            switch_connected(fake, model, 1)
+
+    def test_bound_format_and_factory_words(self):
+        class Fake:
+            def read_reg(self, address):
+                return {0x60007044: 0x12345678, 0x60007048: 0x9ABC}[address]
+        model = "X4_PRO"
+        identity = factory_identity(Fake(), model)
+        self.assertEqual(identity, hashlib.sha256(bytes.fromhex("099abc12345678")).digest())
+        raw = bytes(0x1000000)
+        package = bound_encode(raw, model, identity)
+        self.assertEqual(len(package), 16777296)
+        self.assertEqual(bound_decode(package, model), (raw, identity))
+        with self.assertRaises(ValueError):
+            bound_decode(package, "X4_CLASSIC")
+        with self.assertRaises(ValueError):
+            bound_decode(package[:-1]+b"\x01", model)
 
     def test_physical_flash_capacity_and_security(self):
         class Fake:

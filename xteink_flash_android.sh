@@ -139,41 +139,6 @@ ask_yn() {
 }
 
 # ---------------------------------------------------------------------------
-# Генерация otadata
-# ---------------------------------------------------------------------------
-# Формат otadata (8 KiB = 2 сектора по 4 KiB):
-#   Сектор 0: [ota_seq:4 LE] [padding:28 bytes 0xFF] [crc32:4 LE] [padding:4064 bytes 0xFF]
-#   Сектор 1: все 0xFF (стёртый)
-#
-# Загрузчик выбирает слот: (ota_seq - 1) % num_ota_slots
-#   slot 0 -> ota_seq=1 (или 3, 5, ...)
-#   slot 1 -> ota_seq=2 (или 4, 6, ...)
-# ---------------------------------------------------------------------------
-build_otadata() {
-    local slot="$1"
-    local output_path="$2"
-    "${PYTHON}" - "$slot" "$output_path" <<'PYEOF'
-import sys, struct, binascii
-
-slot = int(sys.argv[1])
-output = sys.argv[2]
-
-ota_seq = slot + 1
-seq_bytes = struct.pack("<I", ota_seq)
-crc = binascii.crc32(seq_bytes, 0xFFFFFFFF) & 0xFFFFFFFF
-
-sector0 = seq_bytes + b"\xff" * 24 + struct.pack("<I", crc)
-sector0 = sector0.ljust(0x1000, b"\xff")
-sector1 = b"\xff" * 0x1000
-
-with open(output, "wb") as f:
-    f.write(sector0 + sector1)
-
-print(f"otadata: slot={slot} ota_seq={ota_seq} crc=0x{crc:08X}", file=sys.stderr)
-PYEOF
-}
-
-# ---------------------------------------------------------------------------
 # Проверка окружения
 # ---------------------------------------------------------------------------
 check_environment() {
@@ -407,11 +372,18 @@ flash_app_only() {
     fi
 
     echo ""
+    warn "Если выбран текущий активный слот, прерывание записи может помешать загрузке."
+    local activate="n"
+    local -a reset_args=()
+    if ask_yn "Сделать слот ${slot} активным после успешной записи?" "y"; then
+        activate="y"
+        reset_args=(--after no_reset)
+    fi
     info "Запись ${bin_file} в слот ${slot} (0x$(printf '%X' "$addr"))..."
     info "Используется --no-stub для надёжности через USB CDC ACM."
     echo ""
 
-    if ! run_esptool --no-stub write_flash \
+    if ! run_esptool --no-stub "${reset_args[@]}" write_flash --flash_mode keep --flash_freq keep --flash_size keep \
         "0x$(printf '%X' "$addr")" "$bin_path" 2>&1; then
         err "Ошибка записи прошивки."
         return 1
@@ -420,8 +392,8 @@ flash_app_only() {
     ok "Прошивка записана в слот ${slot}."
 
     echo ""
-    if ask_yn "Сделать слот ${slot} активным?" "y"; then
-        set_active_slot "$slot"
+    if [[ "$activate" == "y" ]]; then
+        set_active_slot "$slot" no_reset confirmed || return 1
     fi
 }
 
@@ -455,28 +427,17 @@ full_flash() {
     ask_slot "Какой слот сделать активным после полной прошивки?"
     local active="$REPLY"
 
-    info "Генерирую otadata для слота ${active}..."
-    local tmp_otadata
-    tmp_otadata="$(mktemp "${SCRIPT_DIR}/.otadata-write.XXXXXX")" || return 1
-    build_otadata "$active" "$tmp_otadata" || { rm -f "$tmp_otadata"; return 1; }
-
-    info "Полная прошивка: bootloader + partitions + otadata + app0 + app1"
-    info "Оба OTA-слота получат одну прошивку, чтобы не загрузился старый."
-    echo ""
-
-    # write_flash с несколькими адресами — одна команда, не атомарная операция.
-    if ! run_esptool --no-stub write_flash \
+    info "Полная прошивка: bootloader + partitions + app0 + app1; OTA последней."
+    info "Оба OTA-слота получат одну прошивку. Операция не атомарна."
+    if ! run_esptool --no-stub --after no_reset write_flash --flash_mode keep --flash_freq keep --flash_size keep \
         "0x$(printf '%X' "$BOOTLOADER_ADDR")" "$bootloader_path" \
         "0x$(printf '%X' "$PARTITIONS_ADDR")" "$partitions_path" \
-        "0x$(printf '%X' "$OTADATA_ADDR")" "$tmp_otadata" \
         "0x$(printf '%X' "$APP0_ADDR")" "$app_path" \
         "0x$(printf '%X' "$APP1_ADDR")" "$app_path" 2>&1; then
         err "Полная прошивка завершилась с ошибкой."
-        rm -f "$tmp_otadata"
         return 1
     fi
-
-    rm -f "$tmp_otadata"
+    set_active_slot "$active" no_reset confirmed || return 1
     ok "Полная прошивка завершена. Активный слот: ${active}."
 }
 
@@ -484,36 +445,15 @@ full_flash() {
 # Установка активного слота (запись otadata)
 # ---------------------------------------------------------------------------
 set_active_slot() {
-    local slot="$1"
-    local ota_seq=$(( slot + 1 ))
-
-    info "Подготовка otadata: slot=${slot}, ota_seq=${ota_seq}..."
-
-    validate_connected_layout || return 1
-    local tmp_otadata slot_header addr
-    slot_header="$(mktemp "${SCRIPT_DIR}/.slot-header.XXXXXX")" || return 1
-    if [[ "$slot" == 0 ]]; then addr="$APP0_ADDR"; else addr="$APP1_ADDR"; fi
-    if ! run_esptool --no-stub read_flash "$addr" 24 "$slot_header" || ! validate_file header "$slot_header"; then
-        rm -f "$slot_header"
-        err "Выбранный слот не содержит совместимый ESP-образ."
+    local slot="$1" mode="${2:-default_reset}" confirmed="${3:-}"
+    if [[ "$confirmed" != "confirmed" ]]; then
+        ask_yn "Сделать слот $slot активным на $MODEL?" "n" || return 1
+    fi
+    if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" switch "$PORT" "$BAUD" "$MODEL" "$slot" "$mode"; then
+        err "Не удалось подтвердить переключение OTA."
         return 1
     fi
-    rm -f "$slot_header"
-    ask_yn "Сделать слот $slot активным на $MODEL?" "n" || return 1
-    tmp_otadata="$(mktemp "${SCRIPT_DIR}/.otadata-write.XXXXXX")" || return 1
-    build_otadata "$slot" "$tmp_otadata" || { rm -f "$tmp_otadata"; return 1; }
-
-    # write_flash itself erases the addressed sectors; never erase the full chip.
-    info "Записываю otadata..."
-    if ! run_esptool --no-stub write_flash \
-        "0x$(printf '%X' "$OTADATA_ADDR")" "$tmp_otadata" 2>&1; then
-        err "Не удалось записать otadata."
-        rm -f "$tmp_otadata"
-        return 1
-    fi
-
-    rm -f "$tmp_otadata"
-    ok "Активный слот: ${slot} (app${slot} / ota_${slot} / ota_seq=${ota_seq})"
+    ok "OTA: выбранный слот $slot проверен. Запуск прошивки не подтверждён."
 }
 
 # ---------------------------------------------------------------------------
@@ -523,7 +463,7 @@ backup_flash() {
     local backup_path="${SCRIPT_DIR}/xteink_${MODEL}_backup_$(date +%Y%m%d_%H%M%S).bin"
 
     echo ""
-    echo -en "${YELLOW}Путь для бэкапа [${backup_path}]: ${RESET}"
+    echo -en "${YELLOW}Путь для бэкапа (.bin или .xtbackup) [${backup_path}]: ${RESET}"
     local ans
     read -r ans
     backup_path="${ans:-$backup_path}"
@@ -536,20 +476,26 @@ backup_flash() {
     tmp="$(mktemp "${backup_path}.partial.XXXXXX")" || return 1
     chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
     info "Читаю всю flash (16 MiB) через --no-stub, затем проверяю MD5 через ROM."
-    if ! run_esptool --no-stub --after no_reset read_flash 0x0 0x1000000 "$tmp" ||
+    if [[ "$backup_path" == *.xtbackup ]]; then
+        if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" backup-bound "$PORT" "$BAUD" "$MODEL" "$tmp"; then
+            err "Ошибка создания привязанного бэкапа."
+            rm -f "$tmp"
+            return 1
+        fi
+    elif ! run_esptool --no-stub --after no_reset read_flash 0x0 0x1000000 "$tmp" ||
        ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" verify "$PORT" "$BAUD" "$CHIP" "$tmp"; then
         err "Ошибка чтения или проверки; непроверенный файл не сохранён."
         rm -f "$tmp"
         return 1
     fi
-    if ! validate_file full "$tmp"; then
+    if [[ "$backup_path" != *.xtbackup ]] && ! validate_file full "$tmp"; then
         warn "Сохранён сырой дамп для диагностики; обычное восстановление его отклонит."
     fi
     if [[ -e "$backup_path" ]] || ! mv -n "$tmp" "$backup_path" || [[ -e "$tmp" ]]; then
         err "Не удалось сохранить файл. Проверенная копия: $tmp"
         return 1
     fi
-    ok "Проверенный бэкап сохранён: $backup_path (16777216 bytes). Храните его приватно."
+    ok "Проверенный бэкап сохранён: $backup_path Храните его приватно."
 }
 
 # ---------------------------------------------------------------------------
@@ -568,6 +514,15 @@ restore_flash() {
 
     local fsize
     fsize="$(stat -c %s "$backup_path" 2>/dev/null || stat -f %z "$backup_path" 2>/dev/null)"
+    if [[ "$fsize" == 16777296 ]]; then
+        ask_yn "Восстановить привязанный бэкап $MODEL? Будет проверен заводской идентификатор." "n" || return 1
+        if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" restore-bound "$PORT" "$BAUD" "$MODEL" "$backup_path"; then
+            err "Восстановление не подтверждено."
+            return 1
+        fi
+        ok "Привязанный бэкап восстановлен и проверен."
+        return 0
+    fi
     validate_file full "$backup_path" || return 1
     ask_yn "Восстановить ВСЮ flash $MODEL из проверенного бэкапа именно этого устройства?" "n" || return 1
 

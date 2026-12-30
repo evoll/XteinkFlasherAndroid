@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Termux companion: ROM GPIO fingerprint and fail-closed image/layout validation."""
 import hashlib
+import binascii
 import struct
 import sys
 import time
@@ -312,6 +313,214 @@ def partitions(data, model):
         raise ValueError("Partition layout mismatch")
 
 
+def valid_ota_entries(data):
+    if len(data) != 0x2000:
+        raise ValueError("Invalid OTA data size")
+    valid = []
+    for offset in (0, 0x1000):
+        seq, state, crc = struct.unpack_from("<I20xII", data, offset)
+        expected = binascii.crc32(struct.pack("<I", seq), 0xFFFFFFFF) & 0xFFFFFFFF
+        if seq not in (0, 0xFFFFFFFF) and state not in (3, 4) and crc == expected:
+            valid.append((seq, offset))
+    return valid
+
+
+def ota_plan(data, slot):
+    if slot not in (0, 1):
+        raise ValueError("Invalid OTA slot")
+    valid = valid_ota_entries(data)
+    newest = max(valid, key=lambda x: x[0]) if valid else None
+    seq = newest[0] + 1 if newest else slot + 1
+    if (seq - 1) % 2 != slot:
+        seq += 1
+    if seq >= 0xFFFFFFFF:
+        raise ValueError("OTA sequence exhausted")
+    offset = 0x1000 if newest and newest[1] == 0 else 0
+    seq_bytes = struct.pack("<I", seq)
+    crc = binascii.crc32(seq_bytes, 0xFFFFFFFF) & 0xFFFFFFFF
+    return offset, seq, (seq_bytes + b"\xff"*24 + struct.pack("<I", crc)).ljust(0x1000, b"\xff")
+
+
+def slot_structure(esp, model, address):
+    limit = MODELS[model][3]
+    head = esp.read_flash(address, 24)
+    header(head, model)
+    pos = 24
+    for _ in range(head[1]):
+        if pos > limit - 8:
+            raise ValueError("Segment header exceeds OTA slot")
+        raw = esp.read_flash(address + pos, 8)
+        if len(raw) != 8:
+            raise ValueError("Truncated segment header")
+        length = struct.unpack_from("<I", raw, 4)[0]
+        pos += 8
+        if length > limit - pos:
+            raise ValueError("Segment exceeds OTA slot")
+        pos += length
+    if (pos | 15) + 1 + (32 if head[23] else 0) > limit:
+        raise ValueError("Image trailer exceeds OTA slot")
+
+
+def write_region(esp, address, data):
+    block = esp.FLASH_WRITE_SIZE
+    if address % 4096 or not data or block <= 0 or 4096 % block or address + ((len(data)+block-1)//block)*block > FLASH_SIZE:
+        raise ValueError("Invalid ROM write geometry")
+    count = esp.flash_begin(len(data), address)
+    if count != (len(data)+block-1)//block:
+        raise ValueError("Unexpected ROM block count")
+    for seq in range(count):
+        pos = seq*block
+        esp.flash_block(data[pos:pos+block].ljust(block, b"\xff"), seq)
+        if seq and pos % 0x100000 == 0:
+            print(f"Written {pos}/{len(data)} bytes")
+    actual = esp.flash_md5sum(address, len(data)).lower()
+    if actual != hashlib.md5(data).hexdigest():
+        raise ValueError(f"ROM MD5 mismatch at {address:#x}")
+    print(f"Verified ROM MD5 at {address:#x}: {actual}")
+
+
+def switch_connected(esp, model, slot):
+    if slot not in (0, 1):
+        raise ValueError("Invalid OTA slot")
+    partitions(esp.read_flash(0x8000, 0x1000), model)
+    address = 0x10000 if slot == 0 else MODELS[model][2]
+    slot_structure(esp, model, address)
+    existing = esp.read_flash(0xE000, 0x2000)
+    offset, seq, sector = ota_plan(existing, slot)
+    write_region(esp, 0xE000 + offset, sector)
+    entries = valid_ota_entries(esp.read_flash(0xE000, 0x2000))
+    if not entries or max(x[0] for x in entries) != seq:
+        raise ValueError("OTA selection verification failed")
+    print(f"Verified OTA selection: slot {slot}, sequence {seq}")
+
+
+def connect_model(port, baud, model, mode="default_reset"):
+    import esptool
+    chip = MODELS[model][0]
+    esp = esptool.detect_chip(port, int(baud), connect_mode=mode)
+    try:
+        if esp.CHIP_NAME != {"esp32c3": "ESP32-C3", "esp32s3": "ESP32-S3"}[chip]:
+            raise ValueError("Connected chip changed")
+        prepare_flash(esp, chip)
+        return esp
+    except Exception:
+        esp._port.close()
+        raise
+
+
+def reset_rom(esp, model):
+    try:
+        if MODELS[model][0] == "esp32s3":
+            esp.write_reg(0x6000812C, 0, 1)
+            esp.write_reg(0x600080B0, 0x50D83AA1)
+            try:
+                esp.write_reg(0x6000809C, 2000)
+                esp.write_reg(0x60008098, 0xD0000102)
+            finally:
+                esp.write_reg(0x600080B0, 0)
+            time.sleep(0.5)
+        else:
+            esp.hard_reset()
+        print("Reset requested; firmware startup is not confirmed")
+    except Exception as exc:
+        print("Reset not confirmed; manually restart if necessary:", exc, file=sys.stderr)
+
+
+def switch_rom(port, baud, model, slot, mode="default_reset"):
+    esp = connect_model(port, baud, model, mode)
+    try:
+        switch_connected(esp, model, int(slot))
+        reset_rom(esp, model)
+    finally:
+        esp._port.close()
+
+
+BOUND_MAGIC = b"XTEINKB1"
+BOUND_SIZE = FLASH_SIZE + 80
+MODEL_IDS = {"X3": 1, "X4": 2, "X4_CLASSIC": 3, "X4_PRO": 4}
+
+
+def factory_identity(esp, model):
+    chip, chip_id, _, _ = MODELS[model]
+    addr = 0x60008844 if chip == "esp32c3" else 0x60007044
+    mac = ((esp.read_reg(addr+4) & 0xFFFF) << 32) | (esp.read_reg(addr) & 0xFFFFFFFF)
+    if mac in (0, 0xFFFFFFFFFFFF):
+        raise ValueError("Factory identity unavailable")
+    return hashlib.sha256(bytes([chip_id]) + mac.to_bytes(6, "big")).digest()
+
+
+def bound_encode(raw, model, identity):
+    if len(raw) != FLASH_SIZE or len(identity) != 32:
+        raise ValueError("Invalid backup input")
+    return struct.pack("<8sBBHI", BOUND_MAGIC, MODEL_IDS[model], MODELS[model][1], 0, FLASH_SIZE) + identity + hashlib.sha256(raw).digest() + bytes(raw)
+
+
+def bound_decode(data, model):
+    if len(data) != BOUND_SIZE:
+        raise ValueError("Invalid device-bound backup size")
+    if struct.unpack_from("<8sBBHI", data) != (BOUND_MAGIC, MODEL_IDS[model], MODELS[model][1], 0, FLASH_SIZE):
+        raise ValueError("Backup model/header mismatch")
+    raw = data[80:]
+    if hashlib.sha256(raw).digest() != data[48:80]:
+        raise ValueError("Backup SHA-256 mismatch")
+    return raw, data[16:48]
+
+
+def backup_bound(port, baud, model, path):
+    esp = connect_model(port, baud, model)
+    try:
+        identity = factory_identity(esp, model)
+        raw = bytearray()
+        for address in range(0, FLASH_SIZE, 0x10000):
+            chunk = esp.read_flash(address, 0x10000)
+            if len(chunk) != 0x10000:
+                raise ValueError("Incomplete flash read")
+            raw.extend(chunk)
+            if address % 0x100000 == 0:
+                print(f"Read {len(raw)}/{FLASH_SIZE} bytes")
+        if esp.flash_md5sum(0, FLASH_SIZE).lower() != hashlib.md5(raw).hexdigest():
+            raise ValueError("Full flash MD5 mismatch")
+        try:
+            validate_full(raw, model)
+        except ValueError as exc:
+            print("Diagnostic backup; normal restore rejects damaged structure:", exc, file=sys.stderr)
+        package = bound_encode(raw, model, identity)
+        with open(path, "wb") as out:
+            out.write(package)
+        with open(path, "rb") as saved:
+            if saved.read(BOUND_SIZE + 1) != package:
+                raise ValueError("Stored backup verification failed")
+    finally:
+        esp._port.close()
+
+
+def restore_bound(port, baud, model, path):
+    with open(path, "rb") as source:
+        raw, identity = bound_decode(source.read(BOUND_SIZE+1), model)
+    validate_full(raw, model)
+    esp = connect_model(port, baud, model)
+    try:
+        if factory_identity(esp, model) != identity:
+            raise ValueError("Backup belongs to a different physical reader")
+        write_region(esp, 0, raw)
+        reset_rom(esp, model)
+    finally:
+        esp._port.close()
+
+
+def validate_full(data, model):
+    _, _, app1, slot_size = MODELS[model]
+    if len(data) != FLASH_SIZE:
+        raise ValueError("Backup must be exactly 16 MiB")
+    image(data[:0x8000], model, 0x8000)
+    partitions(data[0x8000:0x9000], model)
+    for offset in (0x10000, app1):
+        if data[offset] != 255:
+            image(data[offset:offset+slot_size], model, slot_size)
+        elif data[offset:offset+24] != b"\xff"*24:
+            raise ValueError("Invalid erased app header")
+
+
 def validate(kind, model, path):
     with open(path, "rb") as f:
         data = f.read(0x1000001)
@@ -325,15 +534,7 @@ def validate(kind, model, path):
     elif kind == "bootloader":
         image(data, model, 0x8000)
     elif kind == "full":
-        if len(data) != 0x1000000:
-            raise ValueError("Backup must be exactly 16 MiB")
-        image(data[:0x8000], model, 0x8000)
-        partitions(data[0x8000:0x9000], model)
-        for offset in (0x10000, app1):
-            if data[offset] != 255:
-                image(data[offset:offset+slot_size], model, slot_size)
-            elif data[offset:offset+24] != b"\xff"*24:
-                raise ValueError("Invalid erased app header")
+        validate_full(data, model)
     else:
         raise ValueError("Unknown validation type")
 
@@ -344,6 +545,12 @@ if __name__ == "__main__":
             detect(*sys.argv[2:])
         elif sys.argv[1] == "verify":
             verify_rom(*sys.argv[2:])
+        elif sys.argv[1] == "switch":
+            switch_rom(*sys.argv[2:])
+        elif sys.argv[1] == "backup-bound":
+            backup_bound(*sys.argv[2:])
+        elif sys.argv[1] == "restore-bound":
+            restore_bound(*sys.argv[2:])
         else:
             validate(*sys.argv[1:])
     except Exception as exc:
