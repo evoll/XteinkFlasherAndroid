@@ -6,11 +6,57 @@ import java.security.MessageDigest
 
 /** Fail closed before writing a firmware image or using a fixed OTA layout. */
 object FirmwareValidation {
+    fun header(data: ByteArray, profile: FlashProfile, label: String, offset: Int = 0) {
+        require(offset >= 0 && data.size - offset >= 24) { "$label has a truncated header" }
+        require(u8(data[offset]) == 0xE9) { "$label is not an ESP application/bootloader image" }
+        require(u8(data[offset + 1]) in 1..16) { "$label has an invalid segment count" }
+        val chipId = u8(data[offset + 12]) or (u8(data[offset + 13]) shl 8)
+        require(chipId == profile.chip.imageId) { "$label chip ID $chipId does not match ${profile.chip.displayName}" }
+        require(u8(data[offset + 23]) in 0..1) { "$label has an invalid hash flag" }
+    }
+
     fun image(data: ByteArray, profile: FlashProfile, maxSize: Int, label: String, offset: Int = 0) {
         require(offset >= 0 && data.size - offset in 24..maxSize) { "$label has an invalid size" }
-        require((data[offset].toInt() and 0xFF) == 0xE9) { "$label is not an ESP application/bootloader image" }
-        val chipId = (data[offset + 12].toInt() and 0xFF) or ((data[offset + 13].toInt() and 0xFF) shl 8)
-        require(chipId == profile.chip.imageId) { "$label chip ID $chipId does not match ${profile.chip.displayName}" }
+        header(data, profile, label, offset)
+        val buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        var cursor = offset + 24
+        var checksum = 0xEF
+        repeat(u8(data[offset + 1])) {
+            require(data.size - cursor >= 8) { "$label has a truncated segment header" }
+            val length = buffer.getInt(cursor + 4).toLong() and 0xFFFFFFFFL
+            cursor += 8
+            require(length <= data.size - cursor) { "$label has a truncated segment" }
+            val end = cursor + length.toInt()
+            while (cursor < end) checksum = checksum xor u8(data[cursor++])
+        }
+        val checksumIndex = offset + ((cursor - offset) or 15)
+        require(checksumIndex < data.size && u8(data[checksumIndex]) == checksum) { "$label checksum mismatch or missing checksum" }
+        if (u8(data[offset + 23]) == 1) {
+            val end = checksumIndex + 1
+            require(data.size - end >= 32) { "$label has a truncated SHA-256" }
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(data, offset, end - offset)
+            require(digest.digest().contentEquals(data.copyOfRange(end, end + 32))) { "$label SHA-256 mismatch" }
+        }
+        // Trailing partition padding or vendor metadata is not interpreted as another image.
+    }
+
+    /** Fast remote validation: checks segment boundaries and required trailer, not payload hashes. */
+    fun slotStructure(profile: FlashProfile, label: String, read: (Int, Int) -> ByteArray) {
+        val head = read(0, 24)
+        header(head, profile, label)
+        var cursor = 24
+        repeat(u8(head[1])) {
+            require(cursor <= profile.appSlotSize - 8) { "$label segment header exceeds slot" }
+            val part = read(cursor, 8)
+            require(part.size == 8) { "$label truncated segment header" }
+            val length = ByteBuffer.wrap(part).order(ByteOrder.LITTLE_ENDIAN).getInt(4).toLong() and 0xFFFFFFFFL
+            cursor += 8
+            require(length <= profile.appSlotSize - cursor) { "$label segment exceeds slot" }
+            cursor += length.toInt()
+        }
+        val end = (cursor or 15) + 1 + if (u8(head[23]) == 1) 32 else 0
+        require(end <= profile.appSlotSize) { "$label trailer exceeds slot" }
     }
 
     private data class Partition(val type: Int, val subtype: Int, val offset: Int, val size: Int)
@@ -73,7 +119,7 @@ object FirmwareValidation {
         for (slot in 0..1) {
             val start = profile.slotAddress(slot)
             if ((data[start].toInt() and 0xFF) != 0xFF) {
-                image(data.copyOfRange(start, start + 24), profile, profile.appSlotSize, "app$slot")
+                image(data.copyOfRange(start, start + profile.appSlotSize), profile, profile.appSlotSize, "app$slot")
             } else {
                 // A partially erased header is not a valid populated slot.
                 require((start until start + 24).all { u8(data[it]) == 255 }) { "Invalid erased app$slot header" }

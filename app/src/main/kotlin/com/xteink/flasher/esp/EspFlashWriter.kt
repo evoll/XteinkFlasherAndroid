@@ -72,21 +72,21 @@ class EspFlashWriter(private val executor: EspCommandExecutor) {
      * Finalize flash and optionally reboot the device.
      * @param reboot true to reboot (execute=0 means reboot, confusingly)
      */
-    fun flashEnd(reboot: Boolean = true) {
-        // execute=0 means reboot, execute=1 means stay in bootloader
+    fun flashEnd(reboot: Boolean = true): Boolean {
         val execute = if (reboot) 0 else 1
-        try {
-            val response = executor.executeCommand(
+        val response = try {
+            executor.executeCommand(
                 EspCommand.CMD_FLASH_END,
                 EspCommand.buildFlashEndPayload(execute)
             )
-            if (!response.success && !reboot) {
-                throw EspCommandExecutor.EspException("FLASH_END failed: error ${response.errorCode}")
-            }
         } catch (e: EspCommandExecutor.EspException) {
             if (!reboot) throw e
-            // Reboot can reset USB before the ROM response is fully delivered.
-            // Treat timeout/disconnect during reboot as success.
+            // USB may detach before the response, but this is not a confirmed reset.
+            return false
         }
+        if (!response.success) {
+            throw EspCommandExecutor.EspException("FLASH_END failed: error ${response.errorCode}")
+        }
+        return true
     }
 }

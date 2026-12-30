@@ -55,6 +55,24 @@ class EspBootloader(private val executor: EspCommandExecutor) {
         if (!response.success) throw BootloaderException("Volatile register write failed")
     }
 
+    /**
+     * Volatile ESP32-S3 RTC watchdog reset, matching esptool's S3 target.
+     * Only call after identifying S3 and verifying all flash writes.
+     */
+    fun watchdogResetS3() {
+        // Clear USB force-download mode before a full system reset.
+        writeRegister(0x6000812C, 0, 1)
+        writeRegister(0x600080B0, 0x50D83AA1, -1)
+        try {
+            writeRegister(0x6000809C, 2000, -1)
+            writeRegister(0x60008098, 0xD0000102.toInt(), -1)
+        } finally {
+            // The USB port may already disappear when the watchdog fires.
+            writeRegister(0x600080B0, 0, -1)
+        }
+        Thread.sleep(500)
+    }
+
     /** Refuse raw operations on locked/encrypted or secure-boot devices. */
     fun requirePlainFlash(expectedChip: Int) {
         val response = executor.executeCommand(EspCommand.CMD_GET_SECURITY_INFO, ByteArray(0), responseDataLength = 20)

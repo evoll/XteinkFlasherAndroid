@@ -8,9 +8,12 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 
 class FirmwareValidationTest {
-    private fun image(chip: EspChip, size: Int = 24) = ByteArray(size).apply {
+    private fun image(chip: EspChip, size: Int = 48) = ByteArray(size).apply {
         this[0] = 0xE9.toByte()
+        this[1] = 1
         this[12] = chip.imageId.toByte()
+        this[28] = 4 // one four-byte zero segment
+        this[47] = 0xEF.toByte()
     }
 
     private fun tableFromCsv(file: String): ByteArray {
@@ -90,6 +93,53 @@ class FirmwareValidationTest {
         assertThrows(IllegalArgumentException::class.java) {
             FirmwareValidation.fullImage(ByteArray(1), FlashProfile.X4_PRO)
         }
+    }
+
+    @Test fun corruptImageRejected() {
+        val profile = FlashProfile.X4_PRO
+        val valid = image(profile.chip)
+        FirmwareValidation.image(valid, profile, profile.appSlotSize, "app")
+        for (bad in listOf(valid.copyOf(47), valid.clone().apply { this[1] = 0 },
+            valid.clone().apply { this[32] = 1 }, valid.clone().apply { this[31] = 127 })) {
+            assertThrows(IllegalArgumentException::class.java) {
+                FirmwareValidation.image(bad, profile, profile.appSlotSize, "app")
+            }
+        }
+        val hashed = valid.copyOf(80).apply { this[23] = 1 }
+        MessageDigest.getInstance("SHA-256").digest(hashed.copyOf(48)).copyInto(hashed, 48)
+        FirmwareValidation.image(hashed, profile, profile.appSlotSize, "app")
+        hashed[79] = (hashed[79].toInt() xor 1).toByte()
+        assertThrows(IllegalArgumentException::class.java) {
+            FirmwareValidation.image(hashed, profile, profile.appSlotSize, "app")
+        }
+    }
+
+    @Test fun slotStructureRejectsOutOfBoundsSegments() {
+        val profile = FlashProfile.X4_PRO
+        val valid = image(profile.chip)
+        FirmwareValidation.slotStructure(profile, "slot") { offset, size -> valid.copyOfRange(offset, offset + size) }
+        valid[31] = 127
+        assertThrows(IllegalArgumentException::class.java) {
+            FirmwareValidation.slotStructure(profile, "slot") { offset, size -> valid.copyOfRange(offset, offset + size) }
+        }
+    }
+
+    @Test fun otaUpdatePreservesPreviousSector() {
+        val raw = OtadataBuilder.build(0)
+        val first = raw.copyOfRange(0, 0x1000)
+        val update = OtadataBuilder.planUpdate(raw, 1)
+        assertEquals(0x1000, update.addressOffset)
+        assertEquals(2L, update.sequence)
+        update.bytes.copyInto(raw, update.addressOffset)
+        assertArrayEquals(first, raw.copyOfRange(0, 0x1000))
+        assertEquals(1, OtadataBuilder.parse(raw).activeSlot)
+        val next = OtadataBuilder.planUpdate(raw, 0)
+        assertEquals(0, next.addressOffset)
+        assertEquals(3L, next.sequence)
+        next.bytes.copyInto(raw, next.addressOffset)
+        assertEquals(0, OtadataBuilder.parse(raw).activeSlot)
+        raw[28] = (raw[28].toInt() xor 1).toByte()
+        assertEquals(1, OtadataBuilder.parse(raw).activeSlot)
     }
 
     @Test fun corruptTableRejected() {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.activity.viewModels
 import androidx.compose.runtime.*
 import androidx.navigation.compose.NavHost
@@ -44,9 +45,9 @@ class MainActivity : ComponentActivity() {
 
                 // When device is connected, pass CdcDevice to flash viewmodel
                 LaunchedEffect(connState.cdcDevice, connState.baudRate, connState.profile) {
-                    connState.cdcDevice?.let { device ->
-                        connState.profile?.let { flashViewModel.setCdcDevice(device, connState.baudRate, it) }
-                    }
+                    if (flashState.isFlashing) return@LaunchedEffect
+                    if (connState.cdcDevice == null || connState.profile == null) flashViewModel.clearCdcDevice()
+                    else flashViewModel.setCdcDevice(connState.cdcDevice!!, connState.baudRate, connState.profile!!)
                 }
 
                 NavHost(
@@ -68,10 +69,13 @@ class MainActivity : ComponentActivity() {
                             chipInfo = connState.profile?.let { "${it.title} (selected; chip verified before operation)" },
                             isDarkTheme = isDarkTheme,
                             onToggleTheme = toggleTheme,
-                            onNavigate = { route -> navController.navigate(route) },
+                            onNavigate = { route -> if (!flashState.isFlashing) navController.navigate(route) },
                             onDisconnect = {
-                                connectionViewModel.disconnect()
-                                navController.popBackStack("connection", inclusive = false)
+                                if (!flashState.isFlashing) {
+                                    connectionViewModel.disconnect()
+                                    flashViewModel.clearCdcDevice()
+                                    navController.popBackStack("connection", inclusive = false)
+                                }
                             }
                         )
                     }
@@ -81,7 +85,7 @@ class MainActivity : ComponentActivity() {
                             state = flashState,
                             viewModel = flashViewModel,
                             isFullMode = false,
-                            onBack = { navController.popBackStack() }
+                            onBack = { if (!flashState.isFlashing) navController.popBackStack() }
                         )
                     }
 
@@ -90,7 +94,7 @@ class MainActivity : ComponentActivity() {
                             state = flashState,
                             viewModel = flashViewModel,
                             isFullMode = true,
-                            onBack = { navController.popBackStack() }
+                            onBack = { if (!flashState.isFlashing) navController.popBackStack() }
                         )
                     }
 
@@ -98,7 +102,7 @@ class MainActivity : ComponentActivity() {
                         SlotSwitchScreen(
                             state = flashState,
                             viewModel = flashViewModel,
-                            onBack = { navController.popBackStack() }
+                            onBack = { if (!flashState.isFlashing) navController.popBackStack() }
                         )
                     }
 
@@ -106,7 +110,7 @@ class MainActivity : ComponentActivity() {
                         OtaStatusScreen(
                             state = flashState,
                             viewModel = flashViewModel,
-                            onBack = { navController.popBackStack() }
+                            onBack = { if (!flashState.isFlashing) navController.popBackStack() }
                         )
                     }
 
@@ -115,7 +119,7 @@ class MainActivity : ComponentActivity() {
                             state = flashState,
                             viewModel = flashViewModel,
                             mode = "backup",
-                            onBack = { navController.popBackStack() }
+                            onBack = { if (!flashState.isFlashing) navController.popBackStack() }
                         )
                     }
 
@@ -124,10 +128,11 @@ class MainActivity : ComponentActivity() {
                             state = flashState,
                             viewModel = flashViewModel,
                             mode = "restore",
-                            onBack = { navController.popBackStack() }
+                            onBack = { if (!flashState.isFlashing) navController.popBackStack() }
                         )
                     }
                 }
+                BackHandler(enabled = flashState.isFlashing) { /* Keep the active flash screen visible. */ }
             }
         }
     }

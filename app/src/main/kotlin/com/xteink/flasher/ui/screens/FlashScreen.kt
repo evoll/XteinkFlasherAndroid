@@ -146,7 +146,7 @@ fun FlashScreen(
             onDismissRequest = { confirmFlash = false },
             title = { Text("Confirm firmware write") },
             text = { Text("Target: ${state.profile.title}. Confirm the firmware is intended for this exact model. " +
-                if (isFullMode) "Recovery overwrites bootloader, partition table and both OTA slots." else "Selected slot: app${state.selectedSlot}.") },
+                if (isFullMode) "Recovery overwrites bootloader, partition table and both OTA slots." else "Selected slot: app${state.selectedSlot}. It will be activated after verification. Prefer the inactive slot; overwriting the running slot can prevent boot if interrupted.") },
             confirmButton = { TextButton(onClick = {
                 confirmFlash = false
                 if (isFullMode) viewModel.flashFull() else viewModel.flashAppOnly()

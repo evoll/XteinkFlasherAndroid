@@ -35,6 +35,23 @@ object OtadataBuilder {
         return output
     }
 
+    data class Update(val addressOffset: Int, val sequence: Long, val bytes: ByteArray)
+
+    /** Keep the newest valid sector untouched until its replacement has been written. */
+    fun planUpdate(data: ByteArray, slot: Int): Update {
+        require(data.size == FlashConfig.OTADATA_SIZE && slot in 0..1)
+        val entries = listOf(parseEntry(data), parseEntry(data.copyOfRange(0x1000, 0x1000 + ENTRY_SIZE)))
+        val current = entries.indices.filter { entries[it].activeSlot in 0..1 }
+            .maxByOrNull { entries[it].otaSeq }
+        var sequence = if (current == null) (slot + 1).toLong() else entries[current].otaSeq + 1
+        if ((sequence - 1) % 2 != slot.toLong()) sequence++
+        require(sequence < 0xFFFFFFFFL) { "OTA sequence exhausted; full recovery required" }
+        val bytes = ByteArray(0x1000) { 0xFF.toByte() }
+        writeUInt32(bytes, 0, sequence)
+        writeUInt32(bytes, 28, computeSeqCrc(sequence))
+        return Update(if (current == 0) 0x1000 else 0, sequence, bytes)
+    }
+
     fun parse(data: ByteArray): OtaStatus {
         require(data.size >= 32) { "Otadata must be at least 32 bytes" }
 

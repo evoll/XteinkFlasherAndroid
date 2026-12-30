@@ -245,10 +245,35 @@ def detect(port, baud):
         esp._port.close()
 
 
-def image(data, model, limit):
+def header(data, model):
     _, chip_id, _, _ = MODELS[model]
-    if not (24 <= len(data) <= limit and data[0] == 0xE9 and int.from_bytes(data[12:14], "little") == chip_id):
-        raise ValueError("Invalid image size/header or incompatible chip")
+    if not (len(data) >= 24 and data[0] == 0xE9 and 1 <= data[1] <= 16
+            and int.from_bytes(data[12:14], "little") == chip_id and data[23] in (0, 1)):
+        raise ValueError("Invalid image header or incompatible chip")
+
+
+def image(data, model, limit):
+    if not 24 <= len(data) <= limit:
+        raise ValueError("Invalid image size")
+    header(data, model)
+    pos, checksum = 24, 0xEF
+    for _ in range(data[1]):
+        if len(data) - pos < 8:
+            raise ValueError("Truncated segment header")
+        length = struct.unpack_from("<I", data, pos + 4)[0]
+        pos += 8
+        if length > len(data) - pos:
+            raise ValueError("Truncated segment")
+        for value in memoryview(data)[pos:pos+length]:
+            checksum ^= value
+        pos += length
+    pos |= 15
+    if pos >= len(data) or data[pos] != checksum:
+        raise ValueError("Image checksum mismatch")
+    if data[23] == 1:
+        end = pos + 1
+        if len(data) - end < 32 or hashlib.sha256(data[:end]).digest() != data[end:end+32]:
+            raise ValueError("Image SHA-256 mismatch")
 
 
 def partitions(data, model):
@@ -293,6 +318,8 @@ def validate(kind, model, path):
     _, _, app1, slot_size = MODELS[model]
     if kind == "partitions":
         partitions(data, model)
+    elif kind == "header":
+        header(data, model)
     elif kind == "app":
         image(data, model, slot_size)
     elif kind == "bootloader":
@@ -304,7 +331,7 @@ def validate(kind, model, path):
         partitions(data[0x8000:0x9000], model)
         for offset in (0x10000, app1):
             if data[offset] != 255:
-                image(data[offset:offset+24], model, slot_size)
+                image(data[offset:offset+slot_size], model, slot_size)
             elif data[offset:offset+24] != b"\xff"*24:
                 raise ValueError("Invalid erased app header")
     else:

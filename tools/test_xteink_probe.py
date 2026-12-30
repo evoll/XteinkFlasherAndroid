@@ -30,9 +30,13 @@ class ProbeTests(unittest.TestCase):
             wrong = "X4_PRO" if chip == "esp32c3" else "X4"
             with self.assertRaises(ValueError):
                 partitions(table, wrong)
-            header = bytearray(24)
-            header[0], header[12] = 0xE9, chip_id
+            header = bytearray(48)
+            header[0], header[1], header[12], header[28], header[47] = 0xE9, 1, chip_id, 4, 0xEF
             image(header, model, slot_size)
+            bad = bytearray(header)
+            bad[32] ^= 1
+            with self.assertRaises(ValueError):
+                image(bad, model, slot_size)
             with self.assertRaises(ValueError):
                 image(header, wrong, slot_size)
             if chip == "esp32s3":
@@ -42,10 +46,10 @@ class ProbeTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'flash.bin'
                 raw = bytearray(b'\xff') * 0x1000000
-                raw[:24] = header
+                raw[:48] = header
                 raw[0x8000:0x8000+len(table)] = table
-                raw[0x10000:0x10018] = header
-                raw[app1:app1+24] = header
+                raw[0x10000:0x10030] = header
+                raw[app1:app1+48] = header
                 path.write_bytes(raw)
                 validate('full', model, path)
                 with self.assertRaises(ValueError):

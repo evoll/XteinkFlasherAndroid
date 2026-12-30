@@ -176,6 +176,8 @@ class FlashEngine(
 
         validateConnectedLayout()
         val addr = profile.slotAddress(slot)
+        val current = OtadataBuilder.parse(flashReader.readFlash(FlashConfig.OTADATA_ADDR, FlashConfig.OTADATA_SIZE))
+        if (current.activeSlot == slot) logger.warn("Overwriting currently selected OTA slot; interruption can prevent boot")
         logger.info("Writing app to slot $slot (0x${addr.toString(16).uppercase()})...")
         checkCancelled()
 
@@ -185,6 +187,7 @@ class FlashEngine(
             progress(FlashProgress.Writing("app slot $slot", written, total))
         }
         logger.ok("App written to slot $slot (${formatSpeed(appData.size, started)})")
+        verifyRegion(addr, appData, progress)
 
         writeOtadata(slot, progress)
         resetAfterOperation()
@@ -218,7 +221,8 @@ class FlashEngine(
         flashWriter.writeFlash(FlashConfig.BOOTLOADER_ADDR, bootloaderData) { w, t ->
             progress(FlashProgress.Writing("bootloader", w, t))
         }
-        logger.ok("Bootloader written")
+        verifyRegion(FlashConfig.BOOTLOADER_ADDR, bootloaderData, progress)
+        logger.ok("Bootloader written and verified")
 
         // Write partitions
         logger.info("Writing partition table...")
@@ -226,7 +230,8 @@ class FlashEngine(
         flashWriter.writeFlash(FlashConfig.PARTITIONS_ADDR, partitionsData) { w, t ->
             progress(FlashProgress.Writing("partitions", w, t))
         }
-        logger.ok("Partition table written")
+        verifyRegion(FlashConfig.PARTITIONS_ADDR, partitionsData, progress)
+        logger.ok("Partition table written and verified")
 
         // Write app to slot 0
         logger.info("Writing app to slot 0...")
@@ -234,7 +239,8 @@ class FlashEngine(
         flashWriter.writeFlash(FlashConfig.APP0_ADDR, appData) { w, t ->
             progress(FlashProgress.Writing("app0", w, t))
         }
-        logger.ok("App written to slot 0")
+        verifyRegion(FlashConfig.APP0_ADDR, appData, progress)
+        logger.ok("App written to slot 0 and verified")
 
         // Write same app to slot 1
         logger.info("Writing app to slot 1...")
@@ -242,7 +248,8 @@ class FlashEngine(
         flashWriter.writeFlash(profile.app1Address, appData) { w, t ->
             progress(FlashProgress.Writing("app1", w, t))
         }
-        logger.ok("App written to slot 1")
+        verifyRegion(profile.app1Address, appData, progress)
+        logger.ok("App written to slot 1 and verified")
 
         writeOtadata(activeSlot, progress)
         resetAfterOperation()
@@ -260,7 +267,10 @@ class FlashEngine(
 
         connect(progress)
         validateConnectedLayout()
-        FirmwareValidation.image(flashReader.readFlash(profile.slotAddress(slot), 24), profile, profile.appSlotSize, "Selected OTA slot")
+        FirmwareValidation.slotStructure(profile, "Selected OTA slot") { offset, size ->
+            checkCancelled()
+            flashReader.readFlash(profile.slotAddress(slot) + offset, size)
+        }
         writeOtadata(slot, progress)
         resetAfterOperation()
 
@@ -369,12 +379,14 @@ class FlashEngine(
         progress(FlashProgress.Complete(true, "Flash restored from backup"))
     }
 
-    private fun verifyFlashBytes(data: ByteArray, progress: (FlashProgress) -> Unit) {
+    private fun verifyFlashBytes(data: ByteArray, progress: (FlashProgress) -> Unit) = verifyRegion(0, data, progress)
+
+    private fun verifyRegion(address: Int, data: ByteArray, progress: (FlashProgress) -> Unit) {
         checkCancelled()
         progress(FlashProgress.Verifying)
         val expected = MessageDigest.getInstance("MD5").digest(data).joinToString("") { "%02x".format(it) }
-        val actual = bootloader.flashMd5(0, data.size)
-        if (actual != expected) throw FlashException("Full flash MD5 mismatch; do not trust this image")
+        val actual = bootloader.flashMd5(address, data.size)
+        if (actual != expected) throw FlashException("Flash MD5 mismatch at 0x${address.toString(16)}; do not trust this image")
         checkCancelled()
         logger.ok("Flash MD5 matches: $actual")
     }
@@ -390,14 +402,17 @@ class FlashEngine(
     private fun writeOtadata(slot: Int, progress: (FlashProgress) -> Unit) {
         checkCancelled()
 
-        val otadata = OtadataBuilder.build(slot)
-        val status = OtadataBuilder.parse(otadata)
-
-        logger.info("Writing otadata for slot $slot (ota_seq=${status.otaSeq})...")
-        flashWriter.writeFlash(FlashConfig.OTADATA_ADDR, otadata) { w, t ->
+        val existing = flashReader.readFlash(FlashConfig.OTADATA_ADDR, FlashConfig.OTADATA_SIZE)
+        val update = OtadataBuilder.planUpdate(existing, slot)
+        val address = FlashConfig.OTADATA_ADDR + update.addressOffset
+        logger.info("Writing alternate OTA sector for slot $slot (ota_seq=${update.sequence})...")
+        flashWriter.writeFlash(address, update.bytes) { w, t ->
             progress(FlashProgress.Writing("otadata", w, t))
         }
-        logger.ok("Otadata written for slot $slot")
+        verifyRegion(address, update.bytes, progress)
+        val selected = OtadataBuilder.parse(flashReader.readFlash(FlashConfig.OTADATA_ADDR, FlashConfig.OTADATA_SIZE))
+        if (selected.activeSlot != slot || selected.otaSeq != update.sequence) throw FlashException("OTA selection verification failed")
+        logger.ok("Otadata written and verified for slot $slot")
     }
 
     private fun formatSpeed(bytes: Int, startedMs: Long): String {
@@ -412,13 +427,22 @@ class FlashEngine(
         logger.info("Rebooting device...")
         RomConnectionFlow.reboot(
             request = {
-                flashWriter.flashEnd(reboot = true)
-                try {
-                    device.resetDevice()
-                } catch (_: Exception) {
-                    // FLASH_END can already have reset the USB controller.
+                if (profile.chip == EspChip.S3) {
+                    // ESP32-S3 USB Serial/JTAG RTS resets the core, not necessarily
+                    // the whole SoC. Use the same RTC watchdog sequence as esptool.
+                    try {
+                        bootloader.watchdogResetS3()
+                        logger.ok("S3 watchdog reset requested; firmware startup is not confirmed")
+                    } catch (e: Exception) {
+                        logger.warn("S3 watchdog reset not confirmed: ${e.message}. If the reader does not start, restart it manually.")
+                    }
+                } else {
+                    val acknowledged = flashWriter.flashEnd(reboot = true)
+                    // Retain the proven C3 reset sequence for existing readers.
+                    try { device.resetDevice() } catch (_: Exception) {}
+                    if (acknowledged) logger.ok("ROM accepted reboot request; firmware startup is not confirmed")
+                    else logger.warn("Reboot not confirmed; restart the reader manually if necessary")
                 }
-                logger.ok("Reboot requested (USB may re-enumerate)")
             },
             close = {
                 // A successful write is not evidence that the old USB handle still exists.

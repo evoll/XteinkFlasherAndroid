@@ -493,7 +493,7 @@ set_active_slot() {
     local tmp_otadata slot_header addr
     slot_header="$(mktemp "${SCRIPT_DIR}/.slot-header.XXXXXX")" || return 1
     if [[ "$slot" == 0 ]]; then addr="$APP0_ADDR"; else addr="$APP1_ADDR"; fi
-    if ! run_esptool --no-stub read_flash "$addr" 24 "$slot_header" || ! validate_file app "$slot_header"; then
+    if ! run_esptool --no-stub read_flash "$addr" 24 "$slot_header" || ! validate_file header "$slot_header"; then
         rm -f "$slot_header"
         err "Выбранный слот не содержит совместимый ESP-образ."
         return 1
