@@ -49,6 +49,9 @@ class ProbeTests(unittest.TestCase):
                 raw = bytearray(b'\xff') * 0x1000000
                 raw[:48] = header
                 raw[0x8000:0x8000+len(table)] = table
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    validate('full', model, path)
                 raw[0x10000:0x10030] = header
                 raw[app1:app1+48] = header
                 path.write_bytes(raw)

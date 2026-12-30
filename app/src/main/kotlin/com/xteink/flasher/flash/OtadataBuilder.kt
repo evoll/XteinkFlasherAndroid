@@ -45,7 +45,7 @@ object OtadataBuilder {
             .maxByOrNull { entries[it].otaSeq }
         var sequence = if (current == null) (slot + 1).toLong() else entries[current].otaSeq + 1
         if ((sequence - 1) % 2 != slot.toLong()) sequence++
-        require(sequence < 0xFFFFFFFFL) { "OTA sequence exhausted; full recovery required" }
+        require(sequence < 0xFFFFFFFFL) { "OTA sequence exhausted; manual recovery of OTA metadata required" }
         val bytes = ByteArray(0x1000) { 0xFF.toByte() }
         writeUInt32(bytes, 0, sequence)
         writeUInt32(bytes, 28, computeSeqCrc(sequence))

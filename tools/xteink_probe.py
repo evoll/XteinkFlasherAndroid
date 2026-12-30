@@ -258,6 +258,7 @@ def image(data, model, limit):
         raise ValueError("Invalid image size")
     header(data, model)
     pos, checksum = 24, 0xEF
+    payload_bytes = 0
     for _ in range(data[1]):
         if len(data) - pos < 8:
             raise ValueError("Truncated segment header")
@@ -265,9 +266,12 @@ def image(data, model, limit):
         pos += 8
         if length > len(data) - pos:
             raise ValueError("Truncated segment")
+        payload_bytes += length
         for value in memoryview(data)[pos:pos+length]:
             checksum ^= value
         pos += length
+    if not payload_bytes:
+        raise ValueError("Image contains no segment payload")
     pos |= 15
     if pos >= len(data) or data[pos] != checksum:
         raise ValueError("Image checksum mismatch")
@@ -346,6 +350,7 @@ def slot_structure(esp, model, address):
     head = esp.read_flash(address, 24)
     header(head, model)
     pos = 24
+    payload_bytes = 0
     for _ in range(head[1]):
         if pos > limit - 8:
             raise ValueError("Segment header exceeds OTA slot")
@@ -356,7 +361,10 @@ def slot_structure(esp, model, address):
         pos += 8
         if length > limit - pos:
             raise ValueError("Segment exceeds OTA slot")
+        payload_bytes += length
         pos += length
+    if not payload_bytes:
+        raise ValueError("Image contains no segment payload")
     if (pos | 15) + 1 + (32 if head[23] else 0) > limit:
         raise ValueError("Image trailer exceeds OTA slot")
 
@@ -514,11 +522,15 @@ def validate_full(data, model):
         raise ValueError("Backup must be exactly 16 MiB")
     image(data[:0x8000], model, 0x8000)
     partitions(data[0x8000:0x9000], model)
+    populated = 0
     for offset in (0x10000, app1):
         if data[offset] != 255:
             image(data[offset:offset+slot_size], model, slot_size)
+            populated += 1
         elif data[offset:offset+24] != b"\xff"*24:
             raise ValueError("Invalid erased app header")
+    if not populated:
+        raise ValueError("Backup contains no populated application slot")
 
 
 def validate(kind, model, path):

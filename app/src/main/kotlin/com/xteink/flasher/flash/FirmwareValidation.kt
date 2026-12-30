@@ -21,14 +21,17 @@ object FirmwareValidation {
         val buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         var cursor = offset + 24
         var checksum = 0xEF
+        var payloadBytes = 0L
         repeat(u8(data[offset + 1])) {
             require(data.size - cursor >= 8) { "$label has a truncated segment header" }
             val length = buffer.getInt(cursor + 4).toLong() and 0xFFFFFFFFL
             cursor += 8
             require(length <= data.size - cursor) { "$label has a truncated segment" }
+            payloadBytes += length
             val end = cursor + length.toInt()
             while (cursor < end) checksum = checksum xor u8(data[cursor++])
         }
+        require(payloadBytes > 0) { "$label contains no segment payload" }
         val checksumIndex = offset + ((cursor - offset) or 15)
         require(checksumIndex < data.size && u8(data[checksumIndex]) == checksum) { "$label checksum mismatch or missing checksum" }
         if (u8(data[offset + 23]) == 1) {
@@ -46,6 +49,7 @@ object FirmwareValidation {
         val head = read(0, 24)
         header(head, profile, label)
         var cursor = 24
+        var payloadBytes = 0L
         repeat(u8(head[1])) {
             require(cursor <= profile.appSlotSize - 8) { "$label segment header exceeds slot" }
             val part = read(cursor, 8)
@@ -53,8 +57,10 @@ object FirmwareValidation {
             val length = ByteBuffer.wrap(part).order(ByteOrder.LITTLE_ENDIAN).getInt(4).toLong() and 0xFFFFFFFFL
             cursor += 8
             require(length <= profile.appSlotSize - cursor) { "$label segment exceeds slot" }
+            payloadBytes += length
             cursor += length.toInt()
         }
+        require(payloadBytes > 0) { "$label contains no segment payload" }
         val end = (cursor or 15) + 1 + if (u8(head[23]) == 1) 32 else 0
         require(end <= profile.appSlotSize) { "$label trailer exceeds slot" }
     }
@@ -116,14 +122,17 @@ object FirmwareValidation {
         image(data.copyOfRange(0, FlashConfig.PARTITIONS_ADDR), profile, FlashConfig.PARTITIONS_ADDR, "Bootloader")
         partitionTable(data.copyOfRange(FlashConfig.PARTITIONS_ADDR, FlashConfig.PARTITIONS_ADDR + 0x1000), profile)
         // Backups may have one erased slot; every populated application must target the chip.
+        var populated = 0
         for (slot in 0..1) {
             val start = profile.slotAddress(slot)
             if ((data[start].toInt() and 0xFF) != 0xFF) {
                 image(data.copyOfRange(start, start + profile.appSlotSize), profile, profile.appSlotSize, "app$slot")
+                populated++
             } else {
                 // A partially erased header is not a valid populated slot.
                 require((start until start + 24).all { u8(data[it]) == 255 }) { "Invalid erased app$slot header" }
             }
         }
+        require(populated > 0) { "Backup contains no populated application slot" }
     }
 }

@@ -176,8 +176,9 @@ class FirmwareValidationTest {
             val raw = ByteArray(profile.flashSize) { 0xFF.toByte() }
             image(profile.chip).copyInto(raw, 0)
             tableFromCsv(table).copyInto(raw, FlashConfig.PARTITIONS_ADDR)
+            assertThrows(IllegalArgumentException::class.java) { FirmwareValidation.fullImage(raw, profile) }
             image(profile.chip).copyInto(raw, profile.slotAddress(0))
-            // Both erased and populated second slots are valid.
+            // An erased second slot is valid only when at least one app exists.
             FirmwareValidation.fullImage(raw, profile)
             image(profile.chip).copyInto(raw, profile.slotAddress(1))
             FirmwareValidation.fullImage(raw, profile)
