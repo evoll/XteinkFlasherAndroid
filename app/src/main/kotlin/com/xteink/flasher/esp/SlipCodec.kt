@@ -40,10 +40,11 @@ object SlipCodec {
         while (i < data.size) {
             if (data[i] == ESCAPE_BYTE) {
                 i++
-                if (i >= data.size) break
+                require(i < data.size) { "Truncated SLIP escape" }
                 when (data[i]) {
                     ESCAPE_FRAME_DELIMITER -> buffer.add(FRAME_DELIMITER)
                     ESCAPE_ESCAPE_BYTE -> buffer.add(ESCAPE_BYTE)
+                    else -> throw IllegalArgumentException("Invalid SLIP escape")
                 }
             } else {
                 buffer.add(data[i])

@@ -10,6 +10,13 @@ class EspCommandExecutor(private val device: CdcAcmDevice) {
 
     class EspException(message: String) : Exception(message)
 
+    private val frames = SlipFrameBuffer()
+
+    fun clearInput() {
+        frames.clear()
+        device.clearInputBuffer()
+    }
+
     /**
      * Send a command and wait for a matching response.
      * @param command Command ID
@@ -31,7 +38,7 @@ class EspCommandExecutor(private val device: CdcAcmDevice) {
         val encoded = SlipCodec.encode(frame)
 
         if (clearInput) {
-            device.clearInputBuffer()
+            clearInput()
         }
 
         // Send the SLIP-encoded frame
@@ -39,26 +46,17 @@ class EspCommandExecutor(private val device: CdcAcmDevice) {
             throw EspException("USB write failed for command 0x${command.toUByte().toString(16).uppercase()}")
         }
 
-        // Read response with timeout
-        val responseBytes = readResponseWithTimeout(timeoutMs)
-            ?: throw EspException("Timeout waiting for response to command 0x${command.toUByte().toString(16).uppercase()}")
-
-        // Decode SLIP
-        val decoded = SlipCodec.decode(responseBytes)
-
-        // Parse response
-        val response = EspCommand.parseResponse(decoded, responseDataLength)
-            ?: throw EspException("Failed to parse response for command 0x${command.toUByte().toString(16).uppercase()}")
-
-        // Verify command echo
-        if (response.command != command) {
-            throw EspException(
-                "Response command mismatch: expected 0x${command.toUByte().toString(16).uppercase()}, " +
-                "got 0x${response.command.toUByte().toString(16).uppercase()}"
-            )
+        // Skip stale command echoes and malformed frames until the same deadline.
+        val deadline = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        while (true) {
+            val remaining = (deadline - System.nanoTime()) / 1_000_000L
+            if (remaining <= 0) break
+            val responseBytes = readSlipFrameWithTimeout(remaining.toInt()) ?: break
+            val decoded = try { SlipCodec.decode(responseBytes) } catch (_: IllegalArgumentException) { continue }
+            val response = EspCommand.parseResponse(decoded, responseDataLength) ?: continue
+            if (response.command == command) return response
         }
-
-        return response
+        throw EspException("Timeout waiting for matching response to command 0x${command.toUByte().toString(16).uppercase()}")
     }
 
     fun sendCommand(
@@ -80,7 +78,7 @@ class EspCommandExecutor(private val device: CdcAcmDevice) {
      */
     fun trySync(maxRetries: Int = 100): Boolean {
         val payload = EspCommand.buildSyncPayload()
-        device.clearInputBuffer()
+        clearInput()
         for (attempt in 0 until maxRetries) {
             try {
                 val response = executeCommand(
@@ -91,7 +89,7 @@ class EspCommandExecutor(private val device: CdcAcmDevice) {
                 )
                 if (response.success) {
                     Thread.sleep(50)
-                    device.clearInputBuffer()
+                    clearInput()
                     return true
                 }
             } catch (_: Exception) {
@@ -106,38 +104,24 @@ class EspCommandExecutor(private val device: CdcAcmDevice) {
      * Read a complete SLIP frame from USB with timeout.
      * Accumulates bytes until a complete frame (between delimiters) is received.
      */
-    private fun readResponseWithTimeout(timeoutMs: Int): ByteArray? {
-        return readSlipFrameWithTimeout(timeoutMs, decode = false)
-    }
-
     fun readRawFrameWithTimeout(timeoutMs: Int): ByteArray? {
-        val frame = readSlipFrameWithTimeout(timeoutMs, decode = false) ?: return null
-        return SlipCodec.decode(frame)
+        val deadline = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        while (true) {
+            val remaining = (deadline - System.nanoTime()) / 1_000_000L
+            if (remaining <= 0) return null
+            val frame = readSlipFrameWithTimeout(remaining.toInt()) ?: return null
+            try { return SlipCodec.decode(frame) } catch (_: IllegalArgumentException) { }
+        }
     }
 
-    private fun readSlipFrameWithTimeout(timeoutMs: Int, decode: Boolean): ByteArray? {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        val buffer = mutableListOf<Byte>()
-        var inFrame = false
-
-        while (System.currentTimeMillis() < deadline) {
-            val chunk = device.read(timeout = minOf(500, maxOf(1, (deadline - System.currentTimeMillis()).toInt())))
-            if (chunk == null || chunk.isEmpty()) continue
-
-            for (b in chunk) {
-                if (b == SlipCodec.FRAME_DELIMITER) {
-                    if (inFrame && buffer.isNotEmpty()) {
-                        // End of frame
-                        val frame = buffer.toByteArray()
-                        return if (decode) SlipCodec.decode(frame) else frame
-                    }
-                    inFrame = true
-                    buffer.clear()
-                } else if (inFrame) {
-                    buffer.add(b)
-                }
-            }
+    private fun readSlipFrameWithTimeout(timeoutMs: Int): ByteArray? {
+        val deadline = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        while (true) {
+            frames.poll()?.let { return it }
+            val remaining = (deadline - System.nanoTime()) / 1_000_000L
+            if (remaining <= 0) return null
+            val chunk = device.read(timeout = minOf(500, remaining.toInt()))
+            if (chunk != null && chunk.isNotEmpty()) frames.feed(chunk)
         }
-        return null
     }
 }

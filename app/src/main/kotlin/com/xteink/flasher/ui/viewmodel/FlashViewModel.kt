@@ -135,7 +135,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    val appData = readUriToBytes(uri)
+                    val appData = readUriToBytes(uri, _uiState.value.profile.appSlotSize)
                     eng.flashAppOnly(appData, slot) { progress ->
                         updateProgress(progress)
                     }
@@ -161,9 +161,9 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    val appData = readUriToBytes(appUri)
-                    val blData = readUriToBytes(blUri)
-                    val partData = readUriToBytes(partUri)
+                    val appData = readUriToBytes(appUri, _uiState.value.profile.appSlotSize)
+                    val blData = readUriToBytes(blUri, com.xteink.flasher.flash.FlashConfig.PARTITIONS_ADDR)
+                    val partData = readUriToBytes(partUri, 0x1000)
                     eng.flashFull(blData, partData, appData, slot) { progress ->
                         updateProgress(progress)
                     }
@@ -329,6 +329,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
             while (true) {
                 val n = input.read(buffer)
                 if (n < 0) break
+                if (n == 0) throw IllegalStateException("File provider returned no data")
                 require(output.size().toLong() + n <= maxSize) { "Selected file exceeds supported size" }
                 output.write(buffer, 0, n)
             }

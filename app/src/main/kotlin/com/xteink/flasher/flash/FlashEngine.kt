@@ -99,7 +99,7 @@ class FlashEngine(
             bootloader.changeBaud(baudRate)
             device.setLineCoding(baudRate)
             Thread.sleep(50)
-            device.clearInputBuffer()
+            executor.clearInput()
             logger.ok("Baud rate: $baudRate")
         }
 
