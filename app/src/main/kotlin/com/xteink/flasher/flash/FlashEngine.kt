@@ -320,10 +320,11 @@ class FlashEngine(
     /**
      * Mode 5: Backup entire 16 MB flash.
      */
-    fun backupFlash(progress: (FlashProgress) -> Unit): ByteArray {
+    fun backupFlash(deviceBound: Boolean, progress: (FlashProgress) -> Unit): ByteArray {
         cancelled = false
         connect(progress)
 
+        val identity = if (deviceBound) readFactoryIdentity() else null
         logger.info("Reading entire flash (16 MB)...")
         logger.info("This may take a while at $baudRate baud")
 
@@ -350,7 +351,7 @@ class FlashEngine(
         // Read-only operation leaves ROM connected; disconnect can reset it safely.
         device.romSessionReady = true
         // The ViewModel reports completion only after file storage/read-back succeeds.
-        return data
+        return if (identity != null) BoundBackup.encode(data, profile, identity) else data
     }
 
     /**
@@ -359,24 +360,35 @@ class FlashEngine(
     fun restoreFlash(backupData: ByteArray, progress: (FlashProgress) -> Unit) {
         cancelled = false
 
-        FirmwareValidation.fullImage(backupData, profile)
+        val decoded = BoundBackup.decode(backupData, profile)
+        FirmwareValidation.fullImage(decoded.raw, profile)
 
         connect(progress)
+        if (decoded.identity != null) {
+            BoundBackup.requireSameDevice(decoded.identity, readFactoryIdentity())
+            logger.ok("Backup identity matches this physical reader")
+        } else logger.warn("Raw BIN has no physical-reader identity; restore relies on user confirmation")
 
-        logger.info("Restoring flash from backup (${backupData.size} bytes)...")
+        logger.info("Restoring flash from backup (${decoded.raw.size} bytes)...")
         checkCancelled()
 
-        flashWriter.writeFlash(0, backupData) { written, total ->
+        flashWriter.writeFlash(0, decoded.raw) { written, total ->
             checkCancelled()
             progress(FlashProgress.Writing("full flash", written, total))
         }
 
         // ROM FLASH_END exits the loader even with reboot=false; verify before that command.
-        verifyFlashBytes(backupData, progress)
+        verifyFlashBytes(decoded.raw, progress)
         logger.ok("Flash restored and verified byte-for-byte by ROM MD5")
         resetAfterOperation()
 
         progress(FlashProgress.Complete(true, "Flash restored from backup"))
+    }
+
+    private fun readFactoryIdentity(): ByteArray {
+        // esptool v4.8.1 C3/S3 MAC_EFUSE_REG (factory eFuse, read-only).
+        val address = if (profile.chip == EspChip.C3) 0x60008844 else 0x60007044
+        return BoundBackup.identity(profile.chip, bootloader.readRegister(address), bootloader.readRegister(address + 4))
     }
 
     private fun verifyFlashBytes(data: ByteArray, progress: (FlashProgress) -> Unit) = verifyRegion(0, data, progress)

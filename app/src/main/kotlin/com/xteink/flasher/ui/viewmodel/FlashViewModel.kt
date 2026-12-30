@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.xteink.flasher.flash.BoundBackup
 import com.xteink.flasher.flash.FlashProfile
 import com.xteink.flasher.flash.FlashEngine
 import com.xteink.flasher.flash.FlashProgress
@@ -41,6 +42,7 @@ data class FlashUiState(
     val otaStatus: OtadataBuilder.OtaStatus? = null,
 
     val backupUri: Uri? = null,
+    val deviceBoundBackup: Boolean = false,
     val restoreUri: Uri? = null,
     val restoreFileName: String? = null,
     val restoreFileSize: Long = 0
@@ -108,6 +110,11 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
     fun setFullMode(full: Boolean) {
         if (_uiState.value.isFlashing) return
         _uiState.value = _uiState.value.copy(isFullMode = full)
+    }
+
+    fun setDeviceBoundBackup(bound: Boolean) {
+        if (_uiState.value.isFlashing) return
+        _uiState.value = _uiState.value.copy(deviceBoundBackup = bound, backupUri = null)
     }
 
     fun setBackupUri(uri: Uri) {
@@ -222,12 +229,12 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    val data = eng.backupFlash { progress -> updateProgress(progress) }
+                    val data = eng.backupFlash(_uiState.value.deviceBoundBackup) { progress -> updateProgress(progress) }
                     application.contentResolver.openOutputStream(backupUri, "wt")?.use { output ->
                         output.write(data)
                     } ?: throw Exception("Cannot open backup file for writing")
                     // Reopen the selected SAF document and verify exactly the bytes persisted.
-                    val saved = readUriToBytes(backupUri, _uiState.value.profile.flashSize)
+                    val saved = readUriToBytes(backupUri, BoundBackup.FILE_SIZE)
                     if (!data.contentEquals(saved)) throw IllegalStateException("Saved backup differs from verified flash data")
                     logger.ok("Backup saved and read-back verified (${data.size} bytes)")
                     updateProgress(FlashProgress.Complete(true, "Backup saved"))
@@ -248,7 +255,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    val data = readUriToBytes(restoreUri, _uiState.value.profile.flashSize)
+                    val data = readUriToBytes(restoreUri, BoundBackup.FILE_SIZE)
                     eng.restoreFlash(data) { progress -> updateProgress(progress) }
                 } catch (e: Exception) {
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
