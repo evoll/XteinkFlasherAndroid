@@ -35,6 +35,7 @@ data class FlashUiState(
     val isFullMode: Boolean = false,
 
     val isFlashing: Boolean = false,
+    val canCancel: Boolean = false,
     val progressPercent: Float = 0f,
     val progressText: String = "",
     val statusMessage: String = "",
@@ -61,7 +62,8 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
     // All UI operations claim the session on the main thread before launching IO.
     private fun beginOperation(): Boolean {
         if (_uiState.value.isFlashing) return false
-        _uiState.value = _uiState.value.copy(isFlashing = true, progressPercent = 0f, otaStatus = null)
+        engine?.prepareOperation()
+        _uiState.value = _uiState.value.copy(isFlashing = true, canCancel = true, progressPercent = 0f, otaStatus = null)
         return true
     }
 
@@ -151,7 +153,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
                 } catch (e: Exception) {
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -179,7 +181,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
                 } catch (e: Exception) {
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -197,7 +199,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
                 } catch (e: Exception) {
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -215,7 +217,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
                 } catch (e: Exception) {
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -241,7 +243,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
                 } catch (e: Exception) {
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -260,7 +262,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
                 } catch (e: Exception) {
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -294,6 +296,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
             is FlashProgress.Writing -> {
                 val pct = (progress.percent * 100).toInt()
                 _uiState.value = _uiState.value.copy(
+                    canCancel = false,
                     progressPercent = progress.percent,
                     progressText = "Writing ${progress.segmentName}: $pct%",
                     statusMessage = "Writing ${progress.segmentName}"
@@ -309,6 +312,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
             }
             is FlashProgress.Verifying -> {
                 _uiState.value = _uiState.value.copy(
+                    canCancel = false,
                     progressText = "Verifying...", statusMessage = "Verifying"
                 )
             }

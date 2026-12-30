@@ -25,18 +25,20 @@ class FlashEngine(
     private val flashWriter = EspFlashWriter(executor)
     private val flashReader = EspFlashReader(executor)
 
-    @Volatile private var cancelled = false
+    private val cancellation = OperationCancellation()
 
     /** Acquires the same reader's current USB serial port, before and after a ROM reset. */
     var reconnectHandler: ((CdcAcmDevice.DeviceInfo) -> Pair<UsbDevice, UsbDeviceConnection>?)? = null
 
+    fun prepareOperation() = cancellation.reset()
+
     fun cancel() {
-        cancelled = true
+        if (!cancellation.request()) logger.warn("Cancellation disabled after erase begins. Keep USB connected until verification finishes.")
     }
 
-    private fun checkCancelled() {
-        if (cancelled) throw FlashCancelledException()
-    }
+    private fun checkCancelled() = cancellation.check()
+
+    private fun beginDestructive() = cancellation.beginDestructive()
 
     /**
      * Connect to the device: enter bootloader, sync, SPI attach, set params.
@@ -78,7 +80,7 @@ class FlashEngine(
             sync = { retries ->
                 checkCancelled()
                 progress(FlashProgress.Syncing)
-                bootloader.sync(retries)
+                bootloader.sync(retries) { checkCancelled() }
             },
             enter = {
                 progress(FlashProgress.Connecting)
@@ -167,7 +169,7 @@ class FlashEngine(
         slot: Int,
         progress: (FlashProgress) -> Unit
     ) {
-        cancelled = false
+        checkCancelled()
         require(slot == 0 || slot == 1) { "Slot must be 0 or 1" }
 
         FirmwareValidation.image(appData, profile, profile.appSlotSize, "Application")
@@ -181,6 +183,8 @@ class FlashEngine(
         logger.info("Writing app to slot $slot (0x${addr.toString(16).uppercase()})...")
         checkCancelled()
 
+        beginDestructive()
+        progress(FlashProgress.Writing("app slot $slot", 0, appData.size))
         val started = System.currentTimeMillis()
         flashWriter.writeFlash(addr, appData) { written, total ->
             checkCancelled()
@@ -206,7 +210,7 @@ class FlashEngine(
         activeSlot: Int,
         progress: (FlashProgress) -> Unit
     ) {
-        cancelled = false
+        checkCancelled()
         require(activeSlot == 0 || activeSlot == 1) { "Slot must be 0 or 1" }
 
         FirmwareValidation.image(appData, profile, profile.appSlotSize, "Application")
@@ -218,6 +222,8 @@ class FlashEngine(
         // Write bootloader
         logger.info("Writing bootloader...")
         checkCancelled()
+        beginDestructive()
+        progress(FlashProgress.Writing("bootloader", 0, bootloaderData.size))
         flashWriter.writeFlash(FlashConfig.BOOTLOADER_ADDR, bootloaderData) { w, t ->
             progress(FlashProgress.Writing("bootloader", w, t))
         }
@@ -262,7 +268,7 @@ class FlashEngine(
      * Mode 3: Switch active OTA slot without flashing.
      */
     fun switchSlot(slot: Int, progress: (FlashProgress) -> Unit) {
-        cancelled = false
+        checkCancelled()
         require(slot == 0 || slot == 1) { "Slot must be 0 or 1" }
 
         connect(progress)
@@ -282,7 +288,7 @@ class FlashEngine(
      * Mode 4: Read current OTA status.
      */
     fun readOtaStatus(progress: (FlashProgress) -> Unit): OtadataBuilder.OtaStatus {
-        cancelled = false
+        checkCancelled()
         connect(progress)
 
         validateConnectedLayout()
@@ -293,6 +299,7 @@ class FlashEngine(
             FlashConfig.OTADATA_ADDR,
             FlashConfig.OTADATA_SIZE
         ) { read, total ->
+            checkCancelled()
             progress(FlashProgress.Reading(read, total))
         }
 
@@ -321,7 +328,7 @@ class FlashEngine(
      * Mode 5: Backup entire 16 MB flash.
      */
     fun backupFlash(deviceBound: Boolean, progress: (FlashProgress) -> Unit): ByteArray {
-        cancelled = false
+        checkCancelled()
         connect(progress)
 
         val identity = if (deviceBound) readFactoryIdentity() else null
@@ -358,7 +365,7 @@ class FlashEngine(
      * Mode 6: Restore flash from backup.
      */
     fun restoreFlash(backupData: ByteArray, progress: (FlashProgress) -> Unit) {
-        cancelled = false
+        checkCancelled()
 
         val decoded = BoundBackup.decode(backupData, profile)
         FirmwareValidation.fullImage(decoded.raw, profile)
@@ -372,6 +379,8 @@ class FlashEngine(
         logger.info("Restoring flash from backup (${decoded.raw.size} bytes)...")
         checkCancelled()
 
+        beginDestructive()
+        progress(FlashProgress.Writing("full flash", 0, decoded.raw.size))
         flashWriter.writeFlash(0, decoded.raw) { written, total ->
             checkCancelled()
             progress(FlashProgress.Writing("full flash", written, total))
@@ -418,6 +427,8 @@ class FlashEngine(
         val update = OtadataBuilder.planUpdate(existing, slot)
         val address = FlashConfig.OTADATA_ADDR + update.addressOffset
         logger.info("Writing alternate OTA sector for slot $slot (ota_seq=${update.sequence})...")
+        beginDestructive()
+        progress(FlashProgress.Writing("otadata", 0, update.bytes.size))
         flashWriter.writeFlash(address, update.bytes) { w, t ->
             progress(FlashProgress.Writing("otadata", w, t))
         }

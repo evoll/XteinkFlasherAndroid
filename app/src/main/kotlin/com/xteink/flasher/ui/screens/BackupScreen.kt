@@ -160,9 +160,10 @@ fun BackupScreen(
             if (state.isFlashing) {
                 OutlinedButton(
                     onClick = { viewModel.cancelFlash() },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                        enabled = state.canCancel
                 ) {
-                    Text("Cancel")
+                    Text(if (state.canCancel) "Cancel" else "Keep USB connected")
                 }
             }
 

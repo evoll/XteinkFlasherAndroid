@@ -125,9 +125,10 @@ fun FlashScreen(
                 if (state.isFlashing) {
                     OutlinedButton(
                         onClick = { viewModel.cancelFlash() },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        enabled = state.canCancel
                     ) {
-                        Text("Cancel")
+                        Text(if (state.canCancel) "Cancel" else "Keep USB connected")
                     }
                 }
             }

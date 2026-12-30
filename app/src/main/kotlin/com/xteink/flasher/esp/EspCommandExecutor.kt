@@ -76,10 +76,11 @@ class EspCommandExecutor(private val device: CdcAcmDevice) {
      * Try to sync with the bootloader. Retries up to [maxRetries] times.
      * @return true if sync succeeded
      */
-    fun trySync(maxRetries: Int = 100): Boolean {
+    fun trySync(maxRetries: Int = 100, checkCancelled: () -> Unit = {}): Boolean {
         val payload = EspCommand.buildSyncPayload()
         clearInput()
         for (attempt in 0 until maxRetries) {
+            checkCancelled()
             try {
                 val response = executeCommand(
                     EspCommand.CMD_SYNC,
