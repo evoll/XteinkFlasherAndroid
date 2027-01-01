@@ -548,3 +548,12 @@ Root, `/dev/ttyACM0`, Termux и `su -c` не требуются.
 | `Xteink_Flasher/` | Windows GUI (CustomTkinter + PyInstaller + esptool) |
 | [`xteink_flash_android.sh`](xteink_flash_android.sh) | Bash-скрипт для Android/Termux (root), все четыре модели; рядом нужен `tools/xteink_probe.py` |
 | `ESPFlasher-X4/` | C# reference implementation (прототип для порта) |
+
+
+### 1.1.11 — ESP32-S3 reset and USB recovery (hardware validation pending)
+
+- Native USB Serial/JTAG ROM entry uses the ordered DTR/RTS transitions from esptool v4.8.1. ROM SYNC retries reopen the current Android USB port rather than repeatedly using a stale descriptor.
+- Disable the RTC watchdog and enable SWD auto-feed for the S3 USB ROM console, following esptool's S3 initialization. On exit, clear forced download, use native RTS reset for high boot strap or RTC watchdog reset for manual low boot strap.
+- A failed ROM metadata read can retry once on a fresh verified session **before any flash erase**. After writing the alternate OTA sector, verify both sectors with a ROM MD5 rather than another series of SPI_READ calls. Never retry a destructive write automatically.
+- Logs distinguish verified OTA selection from unverified firmware startup. If USB serial is missing, record the Android USB inventory (VID/PID, interface classes, permission) without serial numbers. A reader exposing only mass storage may still require manual ROM entry or a Power restart.
+- No changes to partition geometry, stored NVS or filesystem in app-only/switch operations. A real X4 Pro/Classic retest is required; no assertion that a third-party firmware's startup crash has been fixed.

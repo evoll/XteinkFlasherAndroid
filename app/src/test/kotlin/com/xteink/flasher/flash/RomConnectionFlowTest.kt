@@ -10,6 +10,7 @@ class RomConnectionFlowTest {
         var manualRom = false
         var failOpen = false
         var failSync = false
+        var delayedSync = 0
 
         fun connect() = RomConnectionFlow.connect(
             reopen = { stage ->
@@ -21,7 +22,7 @@ class RomConnectionFlowTest {
             sync = { tries ->
                 check(port == "current")
                 events += "sync:$tries"
-                if (tries == 3) manualRom else !failSync
+                if (tries == 3) manualRom else !failSync && delayedSync-- <= 0
             },
             enter = {
                 check(port == "current")
@@ -47,7 +48,7 @@ class RomConnectionFlowTest {
         val fake = Fake()
         fake.connect()
         assertEquals(listOf("close", "before ROM entry", "sync:3", "DTR/RTS", "close",
-            "after ROM entry", "sync:150"), fake.events)
+            "after ROM entry 1, attempt 1", "sync:8"), fake.events)
         assertEquals("current", fake.port)
     }
 
@@ -62,6 +63,14 @@ class RomConnectionFlowTest {
         try { fake.connect(); fail("Expected failure") } catch (_: IllegalStateException) {}
         assertEquals(listOf("close", "before ROM entry", "close"), fake.events)
         assertEquals("closed", fake.port)
+    }
+
+    @Test fun delayedEnumerationReopensPortBeforeNextSync() {
+        val fake = Fake().apply { delayedSync = 1 }
+        fake.connect()
+        assertTrue(fake.events.contains("after ROM entry 1, attempt 2"))
+        assertEquals(1, fake.events.count { it == "DTR/RTS" })
+        assertEquals("current", fake.port)
     }
 
     @Test fun failedSyncClosesConnectionForRetry() {

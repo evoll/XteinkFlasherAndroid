@@ -22,6 +22,7 @@ class CdcAcmDevice(
 
     private var controlInterface: UsbInterface? = null
     private var controlIndex: Int = 0
+    private var controlClaimed = false
     private var dataInterface: UsbInterface? = null
     private var bulkInEndpoint: UsbEndpoint? = null
     private var bulkOutEndpoint: UsbEndpoint? = null
@@ -72,6 +73,9 @@ class CdcAcmDevice(
                 bulkInEndpoint = inEp
                 bulkOutEndpoint = outEp
                 claimed = true
+                // Control transfers address the CDC control interface, not the data interface.
+                controlClaimed = controlInterface?.takeIf { it.id != iface.id }
+                    ?.let { connection.claimInterface(it, true) } == true
                 getDeviceInfo() // cache identity while permission and enumeration are current
                 return true
             }
@@ -156,28 +160,17 @@ class CdcAcmDevice(
      */
     fun enterBootloader(): Boolean {
         romSessionReady = false
-        val initial = setDtrRts(dtr = false, rts = false)
-        Thread.sleep(100)
-        val dtr = setDtrRts(dtr = true, rts = false)
-        Thread.sleep(100)
-        val trigger = setDtrRts(dtr = false, rts = true)
-        val repeated = setDtrRts(dtr = false, rts = true)
-        Thread.sleep(100)
-        val last = setDtrRts(dtr = false, rts = false)
-        Thread.sleep(100)
+        val acknowledged = UsbResetSequence.enter(::setDtrRts, Thread::sleep)
         clearInputBuffer()
-        // The bus may disappear during the sequence, so failure after the trigger is expected.
-        return initial || dtr || trigger || repeated || last
+        return acknowledged
     }
 
     /**
      * Reset the device via RTS line (without entering bootloader).
      */
-    fun resetDevice() {
+    fun resetDevice(holdMs: Long = 500): Boolean {
         romSessionReady = false
-        setDtrRts(dtr = false, rts = true)
-        Thread.sleep(500)
-        setDtrRts(dtr = false, rts = false)
+        return UsbResetSequence.reset(::setDtrRts, Thread::sleep, holdMs)
     }
 
     /**
@@ -186,6 +179,10 @@ class CdcAcmDevice(
      */
     fun closeConnection() {
         romSessionReady = false
+        if (controlClaimed) {
+            try { controlInterface?.let { connection.releaseInterface(it) } } catch (_: Exception) {}
+            controlClaimed = false
+        }
         if (claimed) {
             try { dataInterface?.let { connection.releaseInterface(it) } } catch (_: Exception) {}
             claimed = false

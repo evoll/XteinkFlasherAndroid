@@ -396,7 +396,11 @@ def switch_connected(esp, model, slot):
     existing = esp.read_flash(0xE000, 0x2000)
     offset, seq, sector = ota_plan(existing, slot)
     write_region(esp, 0xE000 + offset, sector)
-    entries = valid_ota_entries(esp.read_flash(0xE000, 0x2000))
+    expected = bytearray(existing)
+    expected[offset:offset+len(sector)] = sector
+    if esp.flash_md5sum(0xE000, len(expected)).lower() != hashlib.md5(expected).hexdigest():
+        raise ValueError("OTA region MD5 mismatch")
+    entries = valid_ota_entries(expected)
     if not entries or max(x[0] for x in entries) != seq:
         raise ValueError("OTA selection verification failed")
     print(f"Verified OTA selection: slot {slot}, sequence {seq}")
@@ -420,13 +424,15 @@ def reset_rom(esp, model):
     try:
         if MODELS[model][0] == "esp32s3":
             esp.write_reg(0x6000812C, 0, 1)
-            esp.write_reg(0x600080B0, 0x50D83AA1)
-            try:
+            if esp.read_reg(0x6000812C) & 1:
+                raise ValueError("USB force-download bit did not clear")
+            if esp.read_reg(0x60004038) & 8:
+                esp.hard_reset()
+            else:
+                esp.write_reg(0x600080B0, 0x50D83AA1)
                 esp.write_reg(0x6000809C, 2000)
                 esp.write_reg(0x60008098, 0xD0000102)
-            finally:
-                esp.write_reg(0x600080B0, 0)
-            time.sleep(0.5)
+                time.sleep(1)
         else:
             esp.hard_reset()
         print("Reset requested; firmware startup is not confirmed")

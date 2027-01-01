@@ -43,7 +43,7 @@ fun SlotSwitchScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Text(
                     "Switch the active OTA slot without flashing new firmware.\n" +
-                    "The device will reboot into the selected slot.",
+                    "A restart is requested; startup is not confirmed. If the screen stays unchanged, restart with Power.",
                     modifier = Modifier.padding(16.dp),
                     style = MaterialTheme.typography.bodyMedium
                 )
@@ -86,7 +86,7 @@ fun SlotSwitchScreen(
         AlertDialog(
             onDismissRequest = { showConfirm = false },
             title = { Text("Confirm Slot Switch") },
-            text = { Text("Switch active slot to app${state.selectedSlot}? The device will reboot.") },
+            text = { Text("Switch active slot to app${state.selectedSlot}? A restart will be requested.") },
             confirmButton = {
                 TextButton(onClick = {
                     showConfirm = false

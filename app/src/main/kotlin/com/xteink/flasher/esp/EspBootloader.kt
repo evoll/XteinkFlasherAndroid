@@ -55,22 +55,45 @@ class EspBootloader(private val executor: EspCommandExecutor) {
         if (!response.success) throw BootloaderException("Volatile register write failed")
     }
 
-    /**
-     * Volatile ESP32-S3 RTC watchdog reset, matching esptool's S3 target.
-     * Only call after identifying S3 and verifying all flash writes.
-     */
-    fun watchdogResetS3() {
-        // Clear USB force-download mode before a full system reset.
+    /** esptool v4.8.1: USB Serial/JTAG core reset does not reset RTC watchdogs. */
+    fun prepareS3UsbWatchdogs() {
+        if ((readRegister(0x3FCEF14C) and 0xFF) != 4L) return
+        writeRegister(0x600080B0, 0x50D83AA1, -1)
+        try { writeRegister(0x60008098, 0, -1) }
+        finally { writeRegister(0x600080B0, 0, -1) }
+        writeRegister(0x600080B8, 0x8F1D312A.toInt(), -1)
+        try { writeRegister(0x600080B4, Int.MIN_VALUE, Int.MIN_VALUE) }
+        finally { writeRegister(0x600080B8, 0, -1) }
+    }
+
+    /** Clear forced USB download mode and inspect the latched boot strap. */
+    fun prepareS3Reset(): Boolean {
         writeRegister(0x6000812C, 0, 1)
+        if ((readRegister(0x6000812C) and 1L) != 0L)
+            throw BootloaderException("USB force-download bit did not clear")
+        return (readRegister(0x60004038) and 8L) != 0L
+    }
+
+    /** Full watchdog reset, reserved for manual ROM entry (latched GPIO0 low). */
+    fun watchdogResetS3(): Boolean {
         writeRegister(0x600080B0, 0x50D83AA1, -1)
         try {
             writeRegister(0x6000809C, 2000, -1)
-            writeRegister(0x60008098, 0xD0000102.toInt(), -1)
-        } finally {
-            // The USB port may already disappear when the watchdog fires.
-            writeRegister(0x600080B0, 0, -1)
+        } catch (e: Exception) {
+            try { writeRegister(0x600080B0, 0, -1) } catch (_: Exception) {}
+            throw e
         }
-        Thread.sleep(500)
+        // Once the watchdog has been enabled the port may disappear before its
+        // reply. Do not send further commands if the trigger is unacknowledged.
+        val acknowledged = try {
+            writeRegister(0x60008098, 0xD0000102.toInt(), -1)
+            true
+        } catch (_: EspCommandExecutor.EspException) { false }
+        if (acknowledged) {
+            try { writeRegister(0x600080B0, 0, -1) } catch (_: Exception) {}
+        }
+        Thread.sleep(1000)
+        return acknowledged
     }
 
     /** Refuse raw operations on locked/encrypted or secure-boot devices. */

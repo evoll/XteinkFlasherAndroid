@@ -111,7 +111,7 @@ class UsbSerialManager(private val context: Context) {
             val candidates = getCdcDevices().filter {
                 it.vendorId == previous.vendorId && it.productId == previous.productId
             }
-            if (candidates.size > 1) return null
+            if (candidates.size > 1) throw IllegalStateException("Multiple matching USB serial ports; connect only one reader")
             val candidate = candidates.singleOrNull()
             if (candidate != null) {
                 if (!hasPermission(candidate)) {
@@ -121,13 +121,17 @@ class UsbSerialManager(private val context: Context) {
                     }
                 } else {
                     val serial = try { candidate.serialNumber } catch (_: Exception) { null }
-                    if (!UsbPortPolicy.serialCompatible(previous.serialNumber, serial)) return null
+                    if (!UsbPortPolicy.serialCompatible(previous.serialNumber, serial)) throw IllegalStateException("USB serial identity changed; disconnect and select the reader again")
                     openDevice(candidate)?.let { return candidate to it }
                 }
             }
             Thread.sleep(200)
         }
-        return null
+        val inventory = getAllDevices().joinToString("; ") { dev ->
+            val classes = (0 until dev.interfaceCount).joinToString(",") { dev.getInterface(it).interfaceClass.toString(16) }
+            "%04X:%04X interfaces=%s permission=%s".format(dev.vendorId, dev.productId, classes, hasPermission(dev))
+        }.ifEmpty { "none" }
+        throw IllegalStateException("No matching USB serial port. Android USB inventory: $inventory. Restart reader with Power or exit USB Drive mode, then retry.")
     }
 
     fun openDevice(device: UsbDevice): UsbDeviceConnection? {

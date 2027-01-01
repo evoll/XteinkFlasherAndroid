@@ -30,12 +30,14 @@ class EspFlashReader(private val executor: EspCommandExecutor) {
         while (offset < size) {
             val chunkSize = minOf(READ_CHUNK_SIZE, size - offset)
 
-            val response = executor.executeCommand(
+            val response = try { executor.executeCommand(
                 EspCommand.CMD_SPI_READ,
                 EspCommand.buildSpiReadPayload(address + offset, chunkSize),
                 timeoutMs = EspCommand.TIMEOUT_SPI_READ,
                 responseDataLength = READ_CHUNK_SIZE
-            )
+            ) } catch (e: EspCommandExecutor.EspException) {
+                throw EspCommandExecutor.EspException("SPI_READ at 0x${(address + offset).toString(16)}: ${e.message}")
+            }
 
             if (!response.success) {
                 throw EspCommandExecutor.EspException(
