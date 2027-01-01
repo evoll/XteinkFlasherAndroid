@@ -40,7 +40,7 @@ fun HomeScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Xteink X4 Flasher") },
+                title = { Text("Xteink Flasher") },
                 actions = {
                     IconButton(onClick = onToggleTheme) {
                         Icon(

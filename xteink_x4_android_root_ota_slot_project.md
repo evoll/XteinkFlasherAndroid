@@ -647,25 +647,27 @@ otadata 0x00e000 size 0x002000
 
 ---
 
-## 19. Автоматизированный скрипт `x4_flash_android.sh`
+## 19. Автоматизированный скрипт `xteink_flash_android.sh`
 
-Вместо ручного ввода команд из разделов 3-15 используется один bash-скрипт, который объединяет все наработки и адаптирует логику Windows-флешера (`flash.py`) под Android/Termux.
+С версии 1.1.2 скрипт определяет ESP32-C3/S3 и модель, использует соответствующую разметку и проверяет образы. Старые ручные примеры выше относятся только к C3 X4. Для S3 app1 = `0x7F0000`, размер слота = `0x7E0000`. См. [автоопределение](docs/AUTO-DETECTION.md).
+
+Вместо ручного ввода команд из разделов 3-15 используется bash-скрипт с Python-компаньоном `tools/xteink_probe.py` (оба файла обязательны), который объединяет все наработки и адаптирует логику Windows-флешера (`flash.py`) под Android/Termux.
 
 ### Файл
 
 ```text
-x4_flash_android.sh
+xteink_flash_android.sh
 ```
 
 ### Быстрый старт
 
 ```bash
 # Первичная установка зависимостей (esptool, pyserial, патч)
-./x4_flash_android.sh --setup
+./xteink_flash_android.sh --setup
 
 # Обычный запуск
-chmod +x x4_flash_android.sh
-./x4_flash_android.sh
+chmod +x xteink_flash_android.sh
+./xteink_flash_android.sh
 ```
 
 Скрипт интерактивно запрашивает порт (по умолчанию `/dev/ttyACM0`) и baud rate (по умолчанию `115200`), затем проверяет окружение и подключение устройства.
@@ -752,7 +754,7 @@ XteinkFlasherAndroid/
 
 ### Отличия от bash-скрипта
 
-| Характеристика | `x4_flash_android.sh` | APK-приложение |
+| Характеристика | `xteink_flash_android.sh` | APK-приложение |
 |---|---|---|
 | Зависимости | Termux + esptool + pyserial + root | Нет (всё встроено) |
 | Root | Обязателен | Не требуется |

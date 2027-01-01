@@ -9,6 +9,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.xteink.flasher.ui.components.FilePickerButton
+import com.xteink.flasher.flash.EspChip
+import com.xteink.flasher.flash.S3BootMode
 import com.xteink.flasher.ui.components.LogViewer
 import com.xteink.flasher.ui.components.SlotSelector
 import com.xteink.flasher.ui.viewmodel.FlashUiState
@@ -23,6 +25,8 @@ fun FlashScreen(
     isFullMode: Boolean,
     onBack: () -> Unit
 ) {
+    var confirmFlash by remember { mutableStateOf(false) }
+    var s3BootMode by remember { mutableStateOf(S3BootMode.MANUAL_POWER) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -42,6 +46,7 @@ fun FlashScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Text("Target: ${state.profile.title} (${state.profile.chip.displayName})", style = MaterialTheme.typography.titleSmall)
             // App binary picker
             FilePickerButton(
                 label = "Select app .bin file",
@@ -51,10 +56,10 @@ fun FlashScreen(
             )
 
             state.appFileUri?.let {
-                val sizeOk = state.appFileSize <= 0x640000L
+                val sizeOk = (state.appFileSize < 0 || state.appFileSize in 24L..state.profile.appSlotSize.toLong())
                 Text(
                     "Size: ${FileUtils.formatSize(state.appFileSize)} " +
-                        if (sizeOk) "✓" else "✗ Too large (limit: 6.25 MB)",
+                        if (state.appFileSize < 0) "(checked before writing)" else if (sizeOk) "✓" else "✗ Invalid size (limit: ${FileUtils.formatSize(state.profile.appSlotSize.toLong())})",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (sizeOk) MaterialTheme.colorScheme.primary
                            else MaterialTheme.colorScheme.error
@@ -84,6 +89,7 @@ fun FlashScreen(
             // Slot selector
             HorizontalDivider()
             SlotSelector(
+                profile = state.profile,
                 selectedSlot = state.selectedSlot,
                 onSlotSelected = { viewModel.setSlot(it) },
                 enabled = !state.isFlashing
@@ -106,12 +112,13 @@ fun FlashScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val canFlash = state.appFileUri != null && !state.isFlashing &&
+                val canFlash = state.appFileUri != null && (state.appFileSize < 0 || state.appFileSize in 24L..state.profile.appSlotSize.toLong()) && !state.isFlashing &&
                     (!isFullMode || (state.bootloaderUri != null && state.partitionsUri != null))
 
                 Button(
                     onClick = {
-                        if (isFullMode) viewModel.flashFull() else viewModel.flashAppOnly()
+                        s3BootMode = S3BootMode.MANUAL_POWER
+                        confirmFlash = true
                     },
                     modifier = Modifier.weight(1f),
                     enabled = canFlash
@@ -122,9 +129,10 @@ fun FlashScreen(
                 if (state.isFlashing) {
                     OutlinedButton(
                         onClick = { viewModel.cancelFlash() },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        enabled = state.canCancel
                     ) {
-                        Text("Cancel")
+                        Text(if (state.canCancel) "Cancel" else "Keep USB connected")
                     }
                 }
             }
@@ -137,5 +145,28 @@ fun FlashScreen(
                 onClear = { viewModel.clearLog() }
             )
         }
+    }
+    if (confirmFlash) {
+        AlertDialog(
+            onDismissRequest = { confirmFlash = false },
+            title = { Text("Confirm firmware write") },
+            text = { Column { Text("Target: ${state.profile.title}. Confirm the firmware is intended for this exact model. " +
+                if (isFullMode) "Recovery overwrites bootloader, partition table and both OTA slots." else "Selected slot: app${state.selectedSlot}. It will be activated after verification. Prefer the inactive slot; overwriting the running slot can prevent boot if interrupted.")
+                if (state.profile.chip == EspChip.S3) {
+                    Text("After verification:", style = MaterialTheme.typography.labelMedium)
+                    S3BootMode.entries.forEach { mode ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = s3BootMode == mode, onClick = { s3BootMode = mode })
+                            Text(mode.label, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            } },
+            confirmButton = { TextButton(onClick = {
+                confirmFlash = false
+                if (isFullMode) viewModel.flashFull(s3BootMode) else viewModel.flashAppOnly(s3BootMode)
+            }) { Text("Flash") } },
+            dismissButton = { TextButton(onClick = { confirmFlash = false }) { Text("Cancel") } }
+        )
     }
 }

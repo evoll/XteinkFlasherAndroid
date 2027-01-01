@@ -11,8 +11,6 @@ class CdcAcmDevice(
     private var connection: UsbDeviceConnection
 ) {
     companion object {
-        private const val USB_CLASS_CDC_DATA = 0x0A
-        private const val USB_CLASS_CDC_CONTROL = 0x02
         private const val USB_RT_ACM = 0x21  // OUT | CLASS | INTERFACE
         private const val SET_CONTROL_LINE_STATE = 0x22
         private const val SET_LINE_CODING = 0x20
@@ -24,10 +22,15 @@ class CdcAcmDevice(
 
     private var controlInterface: UsbInterface? = null
     private var controlIndex: Int = 0
+    private var controlClaimed = false
     private var dataInterface: UsbInterface? = null
     private var bulkInEndpoint: UsbEndpoint? = null
     private var bulkOutEndpoint: UsbEndpoint? = null
     private var claimed = false
+    // State is scoped to the currently claimed connection; ROM chip is re-read before every write.
+    var romSessionReady = false
+        internal set
+    private var knownSerial: String? = null
     private var mDtr = false
     private var mRts = false
 
@@ -41,57 +44,40 @@ class CdcAcmDevice(
     )
 
     fun getDeviceInfo(): DeviceInfo {
+        // Android may refuse descriptor reads when the old device has already detached.
+        val currentSerial = try { device.serialNumber } catch (_: Exception) { null }
+        if (!currentSerial.isNullOrBlank()) knownSerial = currentSerial
         return DeviceInfo(
             deviceName = device.deviceName,
             vendorId = device.vendorId,
             productId = device.productId,
             manufacturerName = try { device.manufacturerName } catch (_: Exception) { null },
             productName = try { device.productName } catch (_: Exception) { null },
-            serialNumber = try { device.serialNumber } catch (_: Exception) { null }
+            serialNumber = knownSerial
         )
     }
 
     fun open(): Boolean {
-        // Find CDC ACM control interface (for DTR/RTS control transfers)
-        for (i in 0 until device.interfaceCount) {
-            val iface = device.getInterface(i)
-            if (iface.interfaceClass == USB_CLASS_CDC_CONTROL) {
-                controlInterface = iface
-                controlIndex = iface.id
-                break
-            }
-        }
-
-        // Find CDC ACM data interface (for bulk transfers)
-        for (i in 0 until device.interfaceCount) {
-            val iface = device.getInterface(i)
-            if (iface.interfaceClass == USB_CLASS_CDC_DATA ||
-                (iface.interfaceClass == UsbConstants.USB_CLASS_VENDOR_SPEC &&
-                 iface.endpointCount >= 2)
-            ) {
-                var inEp: UsbEndpoint? = null
-                var outEp: UsbEndpoint? = null
-
-                for (j in 0 until iface.endpointCount) {
-                    val ep = iface.getEndpoint(j)
-                    if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
-                        if (ep.direction == UsbConstants.USB_DIR_IN) {
-                            inEp = ep
-                        } else {
-                            outEp = ep
-                        }
-                    }
-                }
-
-                if (inEp != null && outEp != null) {
-                    if (connection.claimInterface(iface, true)) {
-                        dataInterface = iface
-                        bulkInEndpoint = inEp
-                        bulkOutEndpoint = outEp
-                        claimed = true
-                        return true
-                    }
-                }
+        if (claimed) return true
+        val port = device.serialPort() ?: return false
+        controlInterface = port.control?.let { device.getInterface(it) }
+        controlIndex = controlInterface?.id ?: 0
+        for (index in port.data) {
+            val iface = device.getInterface(index)
+            val endpoints = (0 until iface.endpointCount).map { iface.getEndpoint(it) }
+                .filter { it.type == UsbConstants.USB_ENDPOINT_XFER_BULK }
+            val inEp = endpoints.firstOrNull { it.direction == UsbConstants.USB_DIR_IN }
+            val outEp = endpoints.firstOrNull { it.direction == UsbConstants.USB_DIR_OUT }
+            if (inEp != null && outEp != null && connection.claimInterface(iface, true)) {
+                dataInterface = iface
+                bulkInEndpoint = inEp
+                bulkOutEndpoint = outEp
+                claimed = true
+                // Control transfers address the CDC control interface, not the data interface.
+                controlClaimed = controlInterface?.takeIf { it.id != iface.id }
+                    ?.let { connection.claimInterface(it, true) } == true
+                getDeviceInfo() // cache identity while permission and enumeration are current
+                return true
             }
         }
         return false
@@ -118,27 +104,28 @@ class CdcAcmDevice(
         val ep = bulkInEndpoint ?: return
         val buffer = ByteArray(READ_BUFFER_SIZE)
         // Drain any pending data
-        while (connection.bulkTransfer(ep, buffer, buffer.size, 50) > 0) {
-            // keep draining
-        }
+        // A running firmware can continuously emit logs; never drain indefinitely.
+        val deadline = android.os.SystemClock.elapsedRealtime() + 500
+        while (android.os.SystemClock.elapsedRealtime() < deadline &&
+            connection.bulkTransfer(ep, buffer, buffer.size, 50) > 0) { /* drain */ }
     }
 
     /**
      * Set DTR and RTS control lines via CDC ACM SET_CONTROL_LINE_STATE.
-     * DTR -> GPIO9 (boot mode select), RTS -> EN (chip reset).
+     * Native USB Serial/JTAG interprets these control lines internally.
      */
-    fun setDtrRts(dtr: Boolean, rts: Boolean) {
+    fun setDtrRts(dtr: Boolean, rts: Boolean): Boolean {
         mDtr = dtr
         mRts = rts
         val value = (if (mDtr) 0x1 else 0) or (if (mRts) 0x2 else 0)
-        connection.controlTransfer(
+        return connection.controlTransfer(
             USB_RT_ACM,
             SET_CONTROL_LINE_STATE,
             value,
             controlIndex,
             null, 0,
             CONTROL_TIMEOUT_MS
-        )
+        ) >= 0
     }
 
     fun setLineCoding(baud: Int) {
@@ -163,7 +150,7 @@ class CdcAcmDevice(
     }
 
     /**
-     * Programmatically enter ESP32-C3 ROM bootloader via the native
+     * Programmatically enter ESP32-C3/S3 ROM bootloader via the native
      * USB Serial/JTAG CDC control-line sequence used by esptool-js.
      * No physical button press is required when USB Serial/JTAG download
      * mode is not disabled and the running firmware keeps USB alive.
@@ -171,26 +158,19 @@ class CdcAcmDevice(
      * This is different from the classic USB-UART bridge sequence where
      * DTR/RTS are physically wired to GPIO9 and EN.
      */
-    fun enterBootloader() {
-        setDtrRts(dtr = false, rts = false)
-        Thread.sleep(100)
-        setDtrRts(dtr = true, rts = false)
-        Thread.sleep(100)
-        setDtrRts(dtr = false, rts = true)
-        setDtrRts(dtr = false, rts = true)
-        Thread.sleep(100)
-        setDtrRts(dtr = false, rts = false)
-        Thread.sleep(100)
+    fun enterBootloader(): Boolean {
+        romSessionReady = false
+        val acknowledged = UsbResetSequence.enter(::setDtrRts, Thread::sleep)
         clearInputBuffer()
+        return acknowledged
     }
 
     /**
      * Reset the device via RTS line (without entering bootloader).
      */
-    fun resetDevice() {
-        setDtrRts(dtr = false, rts = true)
-        Thread.sleep(500)
-        setDtrRts(dtr = false, rts = false)
+    fun resetDevice(holdMs: Long = 500): Boolean {
+        romSessionReady = false
+        return UsbResetSequence.reset(::setDtrRts, Thread::sleep, holdMs)
     }
 
     /**
@@ -198,6 +178,11 @@ class CdcAcmDevice(
      * Call this before USB re-enumeration (e.g., after enterBootloader triggers a reset).
      */
     fun closeConnection() {
+        romSessionReady = false
+        if (controlClaimed) {
+            try { controlInterface?.let { connection.releaseInterface(it) } } catch (_: Exception) {}
+            controlClaimed = false
+        }
         if (claimed) {
             try { dataInterface?.let { connection.releaseInterface(it) } } catch (_: Exception) {}
             claimed = false
@@ -215,6 +200,7 @@ class CdcAcmDevice(
      * @return true if reconnection succeeded
      */
     fun reconnect(newDevice: UsbDevice, newConnection: UsbDeviceConnection): Boolean {
+        closeConnection()
         device = newDevice
         connection = newConnection
         mDtr = false
@@ -222,13 +208,7 @@ class CdcAcmDevice(
         return open()
     }
 
-    fun close() {
-        if (claimed) {
-            dataInterface?.let { connection.releaseInterface(it) }
-            claimed = false
-        }
-        connection.close()
-    }
+    fun close() = closeConnection()
 
     fun isOpen(): Boolean = claimed
 }

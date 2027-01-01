@@ -1,14 +1,15 @@
 package com.xteink.flasher.ui.viewmodel
 
 import android.app.Application
-import android.hardware.usb.UsbDevice
-import android.hardware.usb.UsbDeviceConnection
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.xteink.flasher.flash.BoundBackup
+import com.xteink.flasher.flash.FlashProfile
 import com.xteink.flasher.flash.FlashEngine
 import com.xteink.flasher.flash.FlashProgress
 import com.xteink.flasher.flash.OtadataBuilder
+import com.xteink.flasher.flash.S3BootMode
 import com.xteink.flasher.usb.CdcAcmDevice
 import com.xteink.flasher.usb.UsbSerialManager
 import com.xteink.flasher.util.FileUtils
@@ -21,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class FlashUiState(
+    val profile: FlashProfile = FlashProfile.X4,
     val appFileUri: Uri? = null,
     val appFileName: String? = null,
     val appFileSize: Long = 0,
@@ -34,6 +36,7 @@ data class FlashUiState(
     val isFullMode: Boolean = false,
 
     val isFlashing: Boolean = false,
+    val canCancel: Boolean = false,
     val progressPercent: Float = 0f,
     val progressText: String = "",
     val statusMessage: String = "",
@@ -41,6 +44,7 @@ data class FlashUiState(
     val otaStatus: OtadataBuilder.OtaStatus? = null,
 
     val backupUri: Uri? = null,
+    val deviceBoundBackup: Boolean = false,
     val restoreUri: Uri? = null,
     val restoreFileName: String? = null,
     val restoreFileSize: Long = 0
@@ -56,55 +60,30 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
     private val usbManager = UsbSerialManager(application)
     private var engine: FlashEngine? = null
 
-    fun setCdcDevice(device: CdcAcmDevice, baudRate: Int) {
-        val eng = FlashEngine(device, logger, baudRate)
-        eng.reconnectHandler = { waitForReenumeration() }
+    // All UI operations claim the session on the main thread before launching IO.
+    private fun beginOperation(): Boolean {
+        if (_uiState.value.isFlashing) return false
+        engine?.prepareOperation()
+        _uiState.value = _uiState.value.copy(isFlashing = true, canCancel = true, progressPercent = 0f, otaStatus = null)
+        return true
+    }
+
+    fun clearCdcDevice() {
+        if (_uiState.value.isFlashing) return
+        engine = null
+        _uiState.value = FlashUiState()
+    }
+
+    fun setCdcDevice(device: CdcAcmDevice, baudRate: Int, profile: FlashProfile) {
+        if (_uiState.value.isFlashing) return
+        _uiState.value = FlashUiState(profile = profile)
+        val eng = FlashEngine(device, logger, baudRate, profile)
+        eng.reconnectHandler = usbManager::waitForReenumeration
         engine = eng
     }
 
-    /**
-     * Wait for the ESP32-C3 to re-enumerate on USB after bootloader entry reset.
-     * Polls UsbManager for up to 5 seconds looking for a device with matching VID:PID.
-     * Returns the new (UsbDevice, UsbDeviceConnection) pair, or null on timeout.
-     */
-    private fun waitForReenumeration(): Pair<UsbDevice, UsbDeviceConnection>? {
-        val maxWaitMs = 5000L
-        val pollIntervalMs = 200L
-        val deadline = System.currentTimeMillis() + maxWaitMs
-
-        // Wait a bit for the device to disappear first
-        Thread.sleep(300)
-
-        while (System.currentTimeMillis() < deadline) {
-            val devices = usbManager.getCdcDevices()
-            for (dev in devices) {
-                if (usbManager.isEsp32C3(dev)) {
-                    // Found the re-enumerated device
-                    if (!usbManager.hasPermission(dev)) {
-                        // Permission may be auto-granted for previously permitted devices
-                        logger.info("Requesting USB permission for re-enumerated device...")
-                        // On Android 12+ previously granted permissions are remembered
-                        if (!usbManager.requestPermission(dev)) {
-                            Thread.sleep(pollIntervalMs)
-                            continue
-                        }
-                    }
-
-                    val connection: UsbDeviceConnection? = usbManager.openDevice(dev)
-                    if (connection != null) {
-                        logger.ok("Re-enumerated device found: ${dev.deviceName}")
-                        return Pair(dev, connection)
-                    }
-                }
-            }
-            Thread.sleep(pollIntervalMs)
-        }
-
-        logger.error("Timed out waiting for device to re-enumerate")
-        return null
-    }
-
     fun setAppFile(uri: Uri) {
+        if (_uiState.value.isFlashing) return
         val name = FileUtils.getDisplayName(application, uri)
         val size = FileUtils.getSize(application, uri)
         _uiState.value = _uiState.value.copy(
@@ -115,28 +94,39 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
     }
 
     fun setBootloaderFile(uri: Uri) {
+        if (_uiState.value.isFlashing) return
         val name = FileUtils.getDisplayName(application, uri)
         _uiState.value = _uiState.value.copy(bootloaderUri = uri, bootloaderName = name)
     }
 
     fun setPartitionsFile(uri: Uri) {
+        if (_uiState.value.isFlashing) return
         val name = FileUtils.getDisplayName(application, uri)
         _uiState.value = _uiState.value.copy(partitionsUri = uri, partitionsName = name)
     }
 
     fun setSlot(slot: Int) {
+        if (_uiState.value.isFlashing) return
         _uiState.value = _uiState.value.copy(selectedSlot = slot)
     }
 
     fun setFullMode(full: Boolean) {
+        if (_uiState.value.isFlashing) return
         _uiState.value = _uiState.value.copy(isFullMode = full)
     }
 
+    fun setDeviceBoundBackup(bound: Boolean) {
+        if (_uiState.value.isFlashing) return
+        _uiState.value = _uiState.value.copy(deviceBoundBackup = bound, backupUri = null)
+    }
+
     fun setBackupUri(uri: Uri) {
+        if (_uiState.value.isFlashing) return
         _uiState.value = _uiState.value.copy(backupUri = uri)
     }
 
     fun setRestoreFile(uri: Uri) {
+        if (_uiState.value.isFlashing) return
         val name = FileUtils.getDisplayName(application, uri)
         val size = FileUtils.getSize(application, uri)
         _uiState.value = _uiState.value.copy(
@@ -146,71 +136,76 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         )
     }
 
-    fun flashAppOnly() {
+    fun flashAppOnly(s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER) {
         val eng = engine ?: return
         val uri = _uiState.value.appFileUri ?: return
         val slot = _uiState.value.selectedSlot
 
+        if (!beginOperation()) return
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    _uiState.value = _uiState.value.copy(isFlashing = true, progressPercent = 0f)
-                    val appData = readUriToBytes(uri)
-                    eng.flashAppOnly(appData, slot) { progress ->
+                    val appData = readUriToBytes(uri, _uiState.value.profile.appSlotSize)
+                    eng.flashAppOnly(appData, slot, s3BootMode) { progress ->
                         updateProgress(progress)
                     }
                 } catch (e: FlashEngine.FlashCancelledException) {
+                    eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error("Cancelled"))
                 } catch (e: Exception) {
+                    eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
     }
 
-    fun flashFull() {
+    fun flashFull(s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER) {
         val eng = engine ?: return
         val appUri = _uiState.value.appFileUri ?: return
         val blUri = _uiState.value.bootloaderUri ?: return
         val partUri = _uiState.value.partitionsUri ?: return
         val slot = _uiState.value.selectedSlot
 
+        if (!beginOperation()) return
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    _uiState.value = _uiState.value.copy(isFlashing = true, progressPercent = 0f)
-                    val appData = readUriToBytes(appUri)
-                    val blData = readUriToBytes(blUri)
-                    val partData = readUriToBytes(partUri)
-                    eng.flashFull(blData, partData, appData, slot) { progress ->
+                    val appData = readUriToBytes(appUri, _uiState.value.profile.appSlotSize)
+                    val blData = readUriToBytes(blUri, com.xteink.flasher.flash.FlashConfig.PARTITIONS_ADDR)
+                    val partData = readUriToBytes(partUri, 0x1000)
+                    eng.flashFull(blData, partData, appData, slot, s3BootMode) { progress ->
                         updateProgress(progress)
                     }
                 } catch (e: FlashEngine.FlashCancelledException) {
+                    eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error("Cancelled"))
                 } catch (e: Exception) {
+                    eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
     }
 
-    fun switchSlot() {
+    fun switchSlot(s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER) {
         val eng = engine ?: return
         val slot = _uiState.value.selectedSlot
 
+        if (!beginOperation()) return
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    _uiState.value = _uiState.value.copy(isFlashing = true, progressPercent = 0f)
-                    eng.switchSlot(slot) { progress -> updateProgress(progress) }
+                    eng.switchSlot(slot, s3BootMode) { progress -> updateProgress(progress) }
                 } catch (e: Exception) {
+                    eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -219,16 +214,17 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
     fun readOtaStatus() {
         val eng = engine ?: return
 
+        if (!beginOperation()) return
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    _uiState.value = _uiState.value.copy(isFlashing = true)
                     val status = eng.readOtaStatus { progress -> updateProgress(progress) }
                     _uiState.value = _uiState.value.copy(otaStatus = status)
                 } catch (e: Exception) {
+                    eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -238,20 +234,24 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         val eng = engine ?: return
         val backupUri = _uiState.value.backupUri ?: return
 
+        if (!beginOperation()) return
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    _uiState.value = _uiState.value.copy(isFlashing = true, progressPercent = 0f)
-                    val data = eng.backupFlash { progress -> updateProgress(progress) }
-                    application.contentResolver.openOutputStream(backupUri)?.use { output ->
+                    val data = eng.backupFlash(_uiState.value.deviceBoundBackup) { progress -> updateProgress(progress) }
+                    application.contentResolver.openOutputStream(backupUri, "wt")?.use { output ->
                         output.write(data)
                     } ?: throw Exception("Cannot open backup file for writing")
-                    logger.ok("Backup saved (${data.size} bytes)")
+                    // Reopen the selected SAF document and verify exactly the bytes persisted.
+                    val saved = readUriToBytes(backupUri, BoundBackup.FILE_SIZE)
+                    if (!data.contentEquals(saved)) throw IllegalStateException("Saved backup differs from verified flash data")
+                    logger.ok("Backup saved and read-back verified (${data.size} bytes)")
                     updateProgress(FlashProgress.Complete(true, "Backup saved"))
                 } catch (e: Exception) {
+                    eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -261,16 +261,17 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         val eng = engine ?: return
         val restoreUri = _uiState.value.restoreUri ?: return
 
+        if (!beginOperation()) return
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    _uiState.value = _uiState.value.copy(isFlashing = true, progressPercent = 0f)
-                    val data = readUriToBytes(restoreUri)
+                    val data = readUriToBytes(restoreUri, BoundBackup.FILE_SIZE)
                     eng.restoreFlash(data) { progress -> updateProgress(progress) }
                 } catch (e: Exception) {
+                    eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))
                 } finally {
-                    _uiState.value = _uiState.value.copy(isFlashing = false)
+                    _uiState.value = _uiState.value.copy(isFlashing = false, canCancel = false)
                 }
             }
         }
@@ -304,6 +305,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
             is FlashProgress.Writing -> {
                 val pct = (progress.percent * 100).toInt()
                 _uiState.value = _uiState.value.copy(
+                    canCancel = false,
                     progressPercent = progress.percent,
                     progressText = "Writing ${progress.segmentName}: $pct%",
                     statusMessage = "Writing ${progress.segmentName}"
@@ -319,6 +321,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
             }
             is FlashProgress.Verifying -> {
                 _uiState.value = _uiState.value.copy(
+                    canCancel = false,
                     progressText = "Verifying...", statusMessage = "Verifying"
                 )
             }
@@ -339,9 +342,18 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         }
     }
 
-    private fun readUriToBytes(uri: Uri): ByteArray {
-        return application.contentResolver.openInputStream(uri)?.use {
-            it.readBytes()
+    private fun readUriToBytes(uri: Uri, maxSize: Int = com.xteink.flasher.flash.FlashConfig.FLASH_SIZE): ByteArray {
+        return application.contentResolver.openInputStream(uri)?.use { input ->
+            val output = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                if (n == 0) throw IllegalStateException("File provider returned no data")
+                require(output.size().toLong() + n <= maxSize) { "Selected file exceeds supported size" }
+                output.write(buffer, 0, n)
+            }
+            output.toByteArray()
         } ?: throw IllegalStateException("Cannot read file: $uri")
     }
 }

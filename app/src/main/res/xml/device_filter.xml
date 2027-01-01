@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- ESP32-C3 USB-Serial/JTAG -->
+    <!-- ESP32-C3/S3 USB-Serial/JTAG (runtime verifies serial interfaces) -->
     <usb-device vendor-id="12346" product-id="4097" />
     <!-- Generic CDC ACM -->
     <usb-device class="2" subclass="2" />

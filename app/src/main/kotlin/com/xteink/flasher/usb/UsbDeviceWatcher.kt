@@ -62,7 +62,6 @@ class UsbDeviceWatcher(private val context: Context) {
     }
 
     fun refreshDeviceList() {
-        val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
-        _attachedDevices.value = usbManager.deviceList.values.toList()
+        _attachedDevices.value = UsbSerialManager(context).getCdcDevices()
     }
 }

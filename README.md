@@ -1,7 +1,26 @@
 # XteinkFlasher Android
 
-Нативное Android-приложение для прошивки и обслуживания **Xteink X4** (ESP32-C3) через USB-C OTG.  
-Полный порт протокола ROM bootloader ESP32-C3 на Kotlin. Работает без внешних зависимостей (Termux, esptool, root).
+Нативное Android-приложение для прошивки и обслуживания **Xteink X3 / X4** (ESP32-C3) и экспериментальной поддержки **X4 Classic / X4 Pro** (ESP32-S3) через USB-C OTG.  
+Протокол ROM bootloader ESP32-C3/S3 реализован на Kotlin. Работает без внешних зависимостей (Termux, esptool, root).
+
+## Поддержка четырёх моделей (ветка разработки 1.1.10)
+
+- По умолчанию модель определяется автоматически: ROM проверяет чип, I²C различает X3/X4 и Classic/Pro, для ESP32-S3 дополнительно считывается восьмисимвольный заводской префикс из eFuse. Неопределённый результат оставляет ручной выбор.
+- Classic и Pro используют 16 МиБ flash, app0 `0x10000`, app1 `0x7F0000`, размер слота `0x7E0000`; остальные адреса C3 ниже описывают прежнюю платформу.
+- Classic и Pro имеют одинаковую разметку и chip ID. Обнаруженные заводские префиксы `X4BB02CN` (Classic) и `X4CB02EN/CN` (Pro) помогают выбрать профиль; перед записью всё равно проверьте точную модель. Есть пользовательский отчёт об успешном переключении X4 Pro на 1.1.5, с необходимостью принудительного перезапуска Licorice; новые изменения ждут аппаратной проверки. [Метод автоопределения](docs/AUTO-DETECTION.md).
+- Backup/Restore: физическая ёмкость 16 МиБ проверяется по JEDEC, сырой BIN сверяется с ROM MD5. Восстановление требует правильной таблицы и образов для чипа. Сохраняйте бэкап только своего экземпляра; NVS содержит персональные данные и калибровки. [Итоговый аудит](docs/FINAL-AUDIT.md).
+- USB Serial/JTAG: все четыре модели используют `303A:1001` в режиме прошивки; USB Drive/MSC не является портом прошивки, даже если VID/PID совпадают. В 1.1.4 восстановлена совместимость CDC, исправлен запрос разрешения Android, повторное подключение и диагностика этапов. В 1.1.5 после перезагрузки старый USB-порт закрывается; следующая операция заново открывает актуальный порт и распознаёт уже активный ROM. [Проверка подключения](docs/USB-CONNECTION.md).
+- [Подробности, ограничения и план тестирования S3](docs/ESP32-S3.md). Корневой APK пока прежний; тестовые APK собираются в GitHub Actions для PR.
+
+### Этапы повышения надёжности
+
+- [1.1.6](docs/SAFETY-1.1.6.md): строгая проверка ESP-образов, ROM MD5 для каждой записанной области, переключение OTA через один сектор и RTC watchdog для S3.
+- [1.1.7](docs/RELIABILITY-1.1.7.md): потоковая буферизация SLIP и устойчивость Android SAF к отсутствующим метаданным.
+- [1.1.8](docs/BACKUP-1.1.8.md): опциональный `.xtbackup` с привязкой к физическому ридеру и SHA-256; обычный BIN остаётся по умолчанию.
+- [1.1.9](docs/TERMUX-1.1.9.md): parity Termux для OTA и `.xtbackup`.
+- [1.1.10](docs/CANCELLATION-1.1.10.md): отмена до начала стирания, блокировка отмены во время разрушительной записи. Не отключайте USB до окончания верификации.
+
+Версия 1.2.0 и слияние в `main` требуют отдельного решения после аппаратных тестов.
 
 ## Содержание
 
@@ -49,7 +68,7 @@
 |---|---|
 | Android | 8.0+ (API 26) |
 | USB | USB Host (OTG) |
-| Устройство | Xteink X4 (ESP32-C3, USB VID:PID `0x303A:0x1001`) |
+| Устройство | X3 / X4 (ESP32-C3), X4 Classic / X4 Pro (ESP32-S3, экспериментально); USB Serial/JTAG VID:PID `0x303A:0x1001`; CDC ACM (не USB Drive/MSC) |
 | Кабель | USB-C OTG |
 | Root | Не требуется |
 | Termux | Не требуется |
@@ -165,7 +184,7 @@ C:/Users/Alexander/OneDrive/Desktop/photo_2026-05-29_07-18-16.jpg
 
 ### 3. Switch Slot
 
-Переключение активного OTA-слота **без файла прошивки**. Устройство перезагружается в выбранный слот.
+Переключение активного OTA-слота **без файла прошивки**. После проверки OTA запрашивается перезагрузка; фактический запуск выбранной прошивки необходимо подтвердить на устройстве.
 
 Применение:
 - Откат на предыдущую прошивку
@@ -173,7 +192,7 @@ C:/Users/Alexander/OneDrive/Desktop/photo_2026-05-29_07-18-16.jpg
 
 ### 4. Read OTA Status
 
-Читает первую OTA-запись из раздела `otadata` (32 байта) и показывает:
+Читает оба сектора раздела `otadata` (8 КиБ), выбирает действительную запись с наибольшим номером и показывает:
 - `ota_seq` — номер OTA-последовательности
 - `CRC` — сохранённый и ожидаемый
 - Активный слот (app0 / app1)
@@ -337,7 +356,7 @@ androidx.documentfile:documentfile:1.0.1
 
 ### Определение чипа
 
-Xteink X4 определяется как ESP32-C3 по USB Serial/JTAG VID:PID `303A:1001` и поддерживаемому bootloader-протоколу.
+USB Serial/JTAG VID:PID `303A:1001` определяет тип интерфейса, не чип. Семейство ESP32-C3/S3 определяется по ответу ROM, модель — по аппаратным признакам.
 
 В логе также выводится probe-значение регистра `0x40001000`, например:
 
@@ -355,17 +374,17 @@ Chip: ESP32-C3 (USB Serial/JTAG, probe=0x1B31506F)
 
 ### Flash read sequence (без stub)
 
-Используется `SPI_READ` (0x0E) с порцией 64 байта за запрос. Медленнее, чем stub-чтение, но не требует загрузки дополнительной программы в RAM. Для экрана OTA Status читаются только первые 32 байта `otadata`, поэтому проверка активного слота выполняется заметно быстрее, чем полный read раздела 8 KB.
+Используется `SPI_READ` (0x0E) с порцией 64 байта за запрос. Медленнее, чем stub-чтение, но не требует загрузки дополнительной программы в RAM. Для экрана OTA Status читаются оба сектора `otadata` (8 КиБ).
 
 ---
 
 ## Автоматический вход в bootloader
 
-Xteink X4 определяется как ESP32-C3 USB Serial/JTAG (`VID:PID 303A:1001`). Для него используется специальная USB Serial/JTAG reset-последовательность через CDC ACM `SET_CONTROL_LINE_STATE`, совместимая с esptool-js. Нажимать кнопки на устройстве обычно **не нужно**, если USB Serial/JTAG download mode не отключён и текущая прошивка не глушит USB.
+Все четыре модели в режиме прошивки используют USB Serial/JTAG (`VID:PID 303A:1001`). Для них используется специальная USB Serial/JTAG reset-последовательность через CDC ACM `SET_CONTROL_LINE_STATE`, совместимая с esptool-js. Нажимать кнопки на устройстве обычно **не нужно**, если USB Serial/JTAG download mode не отключён и текущая прошивка не глушит USB.
 
 ### Механизм
 
-USB CDC ACM `SET_CONTROL_LINE_STATE` (request `0x22`) передаёт состояние DTR/RTS во встроенный USB Serial/JTAG контроллер ESP32-C3. Это **не** классическая схема USB-UART, где DTR физически подключён к GPIO9, а RTS к EN.
+USB CDC ACM `SET_CONTROL_LINE_STATE` (request `0x22`) передаёт состояние DTR/RTS во встроенный USB Serial/JTAG контроллер ESP32-C3/S3. Это **не** классическая схема USB-UART, где DTR физически подключён к GPIO9, а RTS к EN.
 
 ### Последовательность входа
 
@@ -422,8 +441,8 @@ Xteink X4 — ESP32-C3 с 16 MiB flash. Таблица разделов:
 ### Формат
 
 ```text
-Сектор 0: [ota_seq:4 LE] [0xFF x 24] [crc32:4 LE] [0xFF x 4064]
-Сектор 1: 0xFF x 4096 (стёртый)
+Каждый сектор: [ota_seq:4 LE] [OTA label/state:24] [crc32:4 LE] [padding:4064]
+При переключении перезаписывается только сектор, не содержащий последнюю действительную запись.
 ```
 
 ### Алгоритм выбора слота
@@ -447,8 +466,7 @@ binascii.crc32(struct.pack("<I", ota_seq), 0xFFFFFFFF)
 
 ### Реализация
 
-`OtadataBuilder.build(slot)` генерирует 8 KB бинарник в том же формате, что и Windows-проект.  
-`OtadataBuilder.parse(data)` извлекает `OtaStatus` с валидацией CRC.
+`OtadataBuilder.planUpdate(data, slot)` вычисляет следующий номер с правильной чётностью и готовит только один сектор 4 КиБ. Старая действительная запись сохраняется до подтверждения новой. `OtadataBuilder.parse(data)` выбирает действительную запись с наибольшим номером. Запись проверяется ROM MD5 и повторным чтением OTA.
 
 ---
 
@@ -460,7 +478,7 @@ binascii.crc32(struct.pack("<I", ota_seq), 0xFFFFFFFF)
 
 | Описание | VID | PID | Class |
 |---|---|---|---|
-| ESP32-C3 USB-Serial/JTAG | `0x303A` (12346) | `0x1001` (4097) | — |
+| ESP32-C3/S3 USB-Serial/JTAG | `0x303A` (12346) | `0x1001` (4097) | — |
 | Generic CDC ACM | — | — | `0x02` / sub `0x02` |
 
 ### CDC ACM интерфейсы
@@ -507,7 +525,7 @@ Root, `/dev/ttyACM0`, Termux и `su -c` не требуются.
 
 ### Файл прошивки слишком большой
 
-Максимальный размер: **6 553 600 байт** (6400 KB = 0x640000).  
+Максимальный размер: **6 553 600 байт** (`0x640000`) для X3/X4, **8 257 536 байт** (`0x7E0000`) для X4 Classic/Pro.  
 Проверьте, что выбран правильный файл (app firmware, а не полный дамп).
 
 ### Бэкап занимает очень много времени
@@ -528,5 +546,23 @@ Root, `/dev/ttyACM0`, Termux и `su -c` не требуются.
 | Проект | Описание |
 |---|---|
 | `Xteink_Flasher/` | Windows GUI (CustomTkinter + PyInstaller + esptool) |
-| `xteink_x4_android_ota_slot/x4_flash_android.sh` | Bash-скрипт для Android/Termux (требует root) |
+| [`xteink_flash_android.sh`](xteink_flash_android.sh) | Bash-скрипт для Android/Termux (root), все четыре модели; рядом нужен `tools/xteink_probe.py` |
 | `ESPFlasher-X4/` | C# reference implementation (прототип для порта) |
+
+
+### 1.1.11 — ESP32-S3 reset and USB recovery (hardware validation pending)
+
+- Native USB Serial/JTAG ROM entry uses the ordered DTR/RTS transitions from esptool v4.8.1. ROM SYNC retries reopen the current Android USB port rather than repeatedly using a stale descriptor.
+- Disable the RTC watchdog and enable SWD auto-feed for the S3 USB ROM console, following esptool's S3 initialization. On exit, clear forced download, use native RTS reset for high boot strap or RTC watchdog reset for manual low boot strap.
+- A failed ROM metadata read can retry once on a fresh verified session **before any flash erase**. After writing the alternate OTA sector, verify both sectors with a ROM MD5 rather than another series of SPI_READ calls. Never retry a destructive write automatically.
+- Logs distinguish verified OTA selection from unverified firmware startup. If USB serial is missing, record the Android USB inventory (VID/PID, interface classes, permission) without serial numbers. A reader exposing only mass storage may still require manual ROM entry or a Power restart.
+- No changes to partition geometry, stored NVS or filesystem in app-only/switch operations. A real X4 Pro/Classic retest is required; no assertion that a third-party firmware's startup crash has been fixed.
+
+
+### 1.1.12 — historical reset regression audit
+
+The 1.1.5 hardware report showed connection and slot writes working, with manual restart still required in one direction. 1.1.6 replaced the S3 FLASH_END/RTS path with unconditional watchdog reset. 1.1.11 narrowed watchdog use but still used GPIO0 alone to select it. Upstream esptool chooses the special watchdog reset only for USB-OTG with low strap, not native USB Serial/JTAG. 1.1.12 follows that distinction, initializes USB watchdogs immediately after ROM identification before slow I2C probing, and records the actual ROM console and strap in the log. S3 has an explicitly selectable compatibility reset (FLASH_END + RTS as in 1.1.5) in the app flash/switch confirmation dialog for A/B hardware tests; do not enable by default. Failed operations release stale handles, without an extra reset after a partial write. OTA metadata is checked by ROM MD5 before and after the write; no changes to partition maps, app content, NVS or filesystems. Hardware retest required.
+
+Read-only disconnect now uses the same S3 force-download clearing and transport-aware reset rather than only toggling RTS; disconnect runs on the IO dispatcher. This is separate from the verified-write reset. The retry helper is covered by tests for transient failure, invalid geometry and the single-retry limit.
+
+**Recommended S3 completion:** CrossPoint's [flasher change 917c705](https://github.com/crosspoint-reader/crosspoint-tools/commit/917c705d16d16fdc33004a01c0ab71008517bf64) explicitly skips hard reset for X4 Pro, and the [installation guide](https://crosspoint.kr/en/install) calls for reconnecting USB and holding Power on X4 Pro and Classic. Android therefore defaults to Manual Power for S3, permits one native RTS or 1.1.5 compatibility reset when explicitly selected, and keeps ROM available for repeat work if manual boot is not yet requested. Termux similarly defaults to manual completion; `XTEINK_S3_BOOT_MODE=auto bash xteink_flash_android.sh` opts into native reset for OTA/identity-bound restore. Raw restore remains manual. Neither ROM MD5 nor reset acknowledgment proves that firmware has started. C3 behavior is unchanged.

@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.xteink.flasher.flash.BoundBackup
 import com.xteink.flasher.ui.components.FilePickerButton
 import com.xteink.flasher.ui.components.FileSaveButton
 import com.xteink.flasher.ui.components.LogViewer
@@ -35,7 +36,7 @@ fun BackupScreen(
             TopAppBar(
                 title = { Text(if (isBackup) "Backup Flash" else "Restore Flash") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = onBack, enabled = !state.isFlashing) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
@@ -49,6 +50,9 @@ fun BackupScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Text(state.profile.title + " · " + state.profile.chip.displayName,
+                style = MaterialTheme.typography.titleMedium)
+            Text("Raw flash: 0x000000–0xFFFFFF (16 MiB)", style = MaterialTheme.typography.bodySmall)
             if (isBackup) {
                 // Warning about time
                 Card(
@@ -64,17 +68,22 @@ fun BackupScreen(
                     ) {
                         Icon(Icons.Default.Warning, contentDescription = null)
                         Text(
-                            "Full 16MB backup can take a long time. Higher baud rates are faster.",
+                            "Full backup includes settings and calibration. Keep the file private. The ROM read and verification may take a long time.",
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = state.deviceBoundBackup, onCheckedChange = viewModel::setDeviceBoundBackup, enabled = !state.isFlashing)
+                    Text("Device-bound backup (Android restore). Uncheck for raw BIN.")
                 }
 
                 // Output file picker
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 FileSaveButton(
                     label = "Choose backup location",
-                    suggestedName = "x4_backup_$timestamp.bin",
+                    suggestedName = "${state.profile.name.lowercase()}_backup_$timestamp.${if (state.deviceBoundBackup) "xtbackup" else "bin"}",
                     onFileCreated = { viewModel.setBackupUri(it) },
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -106,24 +115,24 @@ fun BackupScreen(
                     ) {
                         Icon(Icons.Default.Warning, contentDescription = null)
                         Text(
-                            "This will OVERWRITE the entire 16MB flash!",
+                            "This overwrites the entire 16 MiB flash, including unit-specific NVS and calibration. Use a backup of this exact reader.",
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }
                 }
 
                 FilePickerButton(
-                    label = "Select backup .bin file",
+                    label = "Select .xtbackup or raw .bin file",
                     selectedFileName = state.restoreFileName,
                     onFilePicked = { viewModel.setRestoreFile(it) },
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 state.restoreUri?.let {
-                    val sizeOk = state.restoreFileSize == 16777216L
+                    val sizeOk = (state.restoreFileSize == state.profile.flashSize.toLong() || state.restoreFileSize == BoundBackup.FILE_SIZE.toLong())
                     Text(
                         "Size: ${FileUtils.formatSize(state.restoreFileSize)} " +
-                            if (sizeOk) "✓" else "⚠ Expected 16,777,216 bytes",
+                            if (sizeOk) "✓" else if (state.restoreFileSize < 0) " (size checked before restore)" else "⚠ Expected raw BIN or device-bound backup",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (sizeOk) MaterialTheme.colorScheme.primary
                                else MaterialTheme.colorScheme.error
@@ -133,7 +142,7 @@ fun BackupScreen(
                 Button(
                     onClick = { showConfirm = true },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = state.restoreUri != null && !state.isFlashing
+                    enabled = state.restoreUri != null && (state.restoreFileSize == state.profile.flashSize.toLong() || state.restoreFileSize == BoundBackup.FILE_SIZE.toLong() || state.restoreFileSize < 0) && !state.isFlashing
                 ) {
                     Text("Restore Flash")
                 }
@@ -151,9 +160,10 @@ fun BackupScreen(
             if (state.isFlashing) {
                 OutlinedButton(
                     onClick = { viewModel.cancelFlash() },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                        enabled = state.canCancel
                 ) {
-                    Text("Cancel")
+                    Text(if (state.canCancel) "Cancel" else "Keep USB connected")
                 }
             }
 
@@ -171,7 +181,7 @@ fun BackupScreen(
         AlertDialog(
             onDismissRequest = { showConfirm = false },
             title = { Text("Confirm Flash Restore") },
-            text = { Text("This will OVERWRITE the entire flash memory. All data will be lost. Continue?") },
+            text = { Text("Restore all flash on ${state.profile.title}? Device-bound backups are checked against the reader factory identity. Raw BIN cannot prove its origin: confirm it belongs to this exact reader. Settings and calibration will be overwritten.") },
             confirmButton = {
                 TextButton(onClick = {
                     showConfirm = false

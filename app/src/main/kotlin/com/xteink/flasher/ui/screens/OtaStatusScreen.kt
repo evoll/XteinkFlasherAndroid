@@ -10,7 +10,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.xteink.flasher.flash.FlashConfig
 import com.xteink.flasher.ui.components.LogViewer
 import com.xteink.flasher.ui.viewmodel.FlashUiState
 import com.xteink.flasher.ui.viewmodel.FlashViewModel
@@ -74,15 +73,15 @@ fun OtaStatusScreen(
                         } else {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
-                                    if (status.crcValid) Icons.Default.CheckCircle
+                                    if (status.activeSlot in 0..1) Icons.Default.CheckCircle
                                     else Icons.Default.Warning,
                                     contentDescription = null,
-                                    tint = if (status.crcValid) MaterialTheme.colorScheme.primary
+                                    tint = if (status.activeSlot in 0..1) MaterialTheme.colorScheme.primary
                                            else MaterialTheme.colorScheme.error
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    "Active: app${status.activeSlot}",
+                                    if (status.activeSlot in 0..1) "Active: app${status.activeSlot}" else "No valid OTA slot",
                                     style = MaterialTheme.typography.titleMedium
                                 )
                             }
@@ -93,7 +92,7 @@ fun OtaStatusScreen(
                             Text("CRC stored:   ${Hex.toHex08(status.storedCrc.toInt())}")
                             Text("CRC expected: ${Hex.toHex08(status.expectedCrc.toInt())} " +
                                 if (status.crcValid) "[OK]" else "[MISMATCH]")
-                            Text("Address: ${Hex.toHex06(FlashConfig.slotAddress(status.activeSlot))}")
+                            if (status.activeSlot in 0..1) Text("Address: ${Hex.toHex06(state.profile.slotAddress(status.activeSlot))}")
                         }
                     }
                 }

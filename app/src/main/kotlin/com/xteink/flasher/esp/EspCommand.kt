@@ -22,6 +22,8 @@ object EspCommand {
     const val CMD_SPI_ATTACH: Byte = 0x0D
     const val CMD_SPI_READ: Byte = 0x0E
     const val CMD_CHANGE_BAUD: Byte = 0x0F
+    const val CMD_SPI_FLASH_MD5: Byte = 0x13
+    const val CMD_GET_SECURITY_INFO: Byte = 0x14
 
     // SYNC pattern: 0x07 0x07 0x12 0x20 + 32x 0x55
     val SYNC_PATTERN: ByteArray = byteArrayOf(
@@ -34,7 +36,6 @@ object EspCommand {
 
     // Chip detection register
     const val CHIP_DETECT_MAGIC_REG: Int = 0x40001000.toInt()
-    const val ESP32C3_MAGIC: Long = 0x1B170A0FL
 
     // Direction bytes
     const val DIR_REQUEST: Byte = 0x00
@@ -114,6 +115,7 @@ object EspCommand {
             val size = buf.short.toInt() and 0xFFFF
             val value = buf.int.toLong() and 0xFFFFFFFFL
 
+            if (direction != DIR_RESPONSE || size != data.size - 8) return null
             val payload = if (data.size > 8) data.copyOfRange(8, data.size) else ByteArray(0)
 
             // Status is the first two bytes after the expected response data.
@@ -164,11 +166,10 @@ object EspCommand {
         return buf.array()
     }
 
-    fun buildFlashEndPayload(execute: Int, entryPoint: Int = 0): ByteArray {
-        val buf = ByteBuffer.allocate(8)
+    fun buildFlashEndPayload(execute: Int): ByteArray {
+        val buf = ByteBuffer.allocate(4)
         buf.order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(execute)
-        buf.putInt(entryPoint)
         return buf.array()
     }
 
@@ -237,6 +238,10 @@ object EspCommand {
         buf.putInt(size)
         return buf.array()
     }
+
+    fun buildFlashMd5Payload(address: Int, size: Int): ByteArray =
+        ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putInt(address).putInt(size)
+            .putInt(0).putInt(0).array()
 
     fun buildChangeBaudPayload(baud: Int): ByteArray {
         val buf = ByteBuffer.allocate(8)

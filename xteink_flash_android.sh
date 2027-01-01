@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Xteink X4 Flasher for Android 16 + Termux + root
+# Xteink Flasher for Android 16 + Termux + root
 # =============================================================================
-# Прошивка .bin и переключение OTA-слотов Xteink X4 (ESP32-C3)
+# Прошивка .bin и переключение OTA-слотов Xteink X3/X4 (ESP32-C3), X4 Classic/Pro (ESP32-S3)
 # через USB-C OTG с Android-телефона.
 #
 # Требования:
@@ -12,8 +12,8 @@
 #   - USB-C OTG кабель + Xteink X4
 #
 # Использование:
-#   chmod +x x4_flash_android.sh
-#   ./x4_flash_android.sh
+#   chmod +x xteink_flash_android.sh
+#   ./xteink_flash_android.sh
 # =============================================================================
 
 set -uo pipefail
@@ -25,7 +25,8 @@ TERMUX_PREFIX="/data/data/com.termux/files/usr"
 TERMUX_HOME="/data/data/com.termux/files/home"
 PYTHON="${TERMUX_PREFIX}/bin/python"
 
-CHIP="esp32c3"
+CHIP="auto"
+MODEL="UNKNOWN"
 DEFAULT_PORT="/dev/ttyACM0"
 DEFAULT_BAUD="115200"
 
@@ -138,41 +139,6 @@ ask_yn() {
 }
 
 # ---------------------------------------------------------------------------
-# Генерация otadata
-# ---------------------------------------------------------------------------
-# Формат otadata (8 KiB = 2 сектора по 4 KiB):
-#   Сектор 0: [ota_seq:4 LE] [padding:28 bytes 0xFF] [crc32:4 LE] [padding:4064 bytes 0xFF]
-#   Сектор 1: все 0xFF (стёртый)
-#
-# Загрузчик выбирает слот: (ota_seq - 1) % num_ota_slots
-#   slot 0 -> ota_seq=1 (или 3, 5, ...)
-#   slot 1 -> ota_seq=2 (или 4, 6, ...)
-# ---------------------------------------------------------------------------
-build_otadata() {
-    local slot="$1"
-    local output_path="$2"
-    "${PYTHON}" - "$slot" "$output_path" <<'PYEOF'
-import sys, struct, binascii
-
-slot = int(sys.argv[1])
-output = sys.argv[2]
-
-ota_seq = slot + 1
-seq_bytes = struct.pack("<I", ota_seq)
-crc = binascii.crc32(seq_bytes, 0xFFFFFFFF) & 0xFFFFFFFF
-
-sector0 = seq_bytes + b"\xff" * 24 + struct.pack("<I", crc)
-sector0 = sector0.ljust(0x1000, b"\xff")
-sector1 = b"\xff" * 0x1000
-
-with open(output, "wb") as f:
-    f.write(sector0 + sector1)
-
-print(f"otadata: slot={slot} ota_seq={ota_seq} crc=0x{crc:08X}", file=sys.stderr)
-PYEOF
-}
-
-# ---------------------------------------------------------------------------
 # Проверка окружения
 # ---------------------------------------------------------------------------
 check_environment() {
@@ -188,8 +154,8 @@ check_environment() {
 
     # esptool
     local ver
-    ver="$(run_root "${PYTHON}" -m esptool version 2>&1 | head -1)" || true
-    if [[ -n "$ver" ]]; then
+    ver="$(run_root "${PYTHON}" -m esptool version 2>&1)" || ver=""
+    if [[ "$ver" == *"esptool.py v4.8.1"* || "$ver" == *"4.8.1"* ]]; then
         ok "esptool: $ver"
     else
         err "esptool не установлен или не запускается."
@@ -210,7 +176,7 @@ print("patched" if "plat == 'android'" in s else "not_patched")
 PY
 )" 2>/dev/null || patch_check="error"
 
-    if [[ "$patch_check" == *"patched"* ]]; then
+    if [[ "$patch_check" == "patched" ]]; then
         ok "pyserial: пропатчен для Android"
     else
         warn "pyserial не пропатчен для Android."
@@ -267,24 +233,66 @@ check_device() {
 
     info "Проверяю порт ${PORT}..."
     local dev_info
-    dev_info="$(run_root ls -l "${PORT}" 2>&1)" || true
+    dev_info="$(run_root ls -l "${PORT}" 2>&1)" || { err "USB-порт недоступен: ${PORT}"; return 1; }
 
     if [[ "$dev_info" == *"No such file"* ]] || [[ "$dev_info" == *"cannot access"* ]]; then
         err "Устройство не найдено на порту ${PORT}"
-        info "Подключите Xteink X4 через USB-C OTG."
+        info "Подключите устройство Xteink через USB OTG."
         info "Проверьте: su -c 'ls -l /dev/ttyACM* /dev/ttyUSB* 2>/dev/null'"
         return 1
     fi
     ok "Порт: $dev_info"
 
-    info "Читаю chip ID..."
-    if run_esptool chip_id 2>&1; then
-        ok "ESP32-C3 обнаружен."
-    else
-        err "Не удалось подключиться к чипу."
-        info "Попробуйте переподключить USB или уменьшить baud rate."
-        return 1
+    detect_model || return 1
+}
+
+detect_model() {
+    local output result chip model
+    info "Определяю чип и периферию (I2C), это может занять некоторое время..."
+    output="$(run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" detect "$PORT" "$BAUD")" || return 1
+    result="$(printf '%s\n' "$output" | grep '^XTEINK_RESULT ' | tail -1)"
+    read -r _ chip model <<< "$result" || return 1
+    case "$chip" in
+        esp32c3|esp32s3) ;;
+        *) err "Неизвестный чип"; return 1 ;;
+    esac
+    if [[ -z "$model" ]]; then return 1; fi
+    if [[ "$model" == UNKNOWN ]]; then
+        warn "Точная модель не определена. Проверьте устройство."
+        if [[ "$chip" == esp32c3 ]]; then
+            echo "1 - X3, 2 - X4"
+            read -r model
+            case "$model" in 1) model=X3 ;; 2) model=X4 ;; *) return 1 ;; esac
+        else
+            echo "1 - X4 Classic, 2 - X4 Pro"
+            read -r model
+            case "$model" in 1) model=X4_CLASSIC ;; 2) model=X4_PRO ;; *) return 1 ;; esac
+        fi
     fi
+    case "$chip:$model" in
+        esp32c3:X3|esp32c3:X4) APP1_ADDR=0x650000; APP_SLOT_SIZE=0x640000 ;;
+        esp32s3:X4_CLASSIC|esp32s3:X4_PRO) APP1_ADDR=0x7F0000; APP_SLOT_SIZE=0x7E0000 ;;
+        *) err "Модель и чип несовместимы"; return 1 ;;
+    esac
+    CHIP="$chip"
+    MODEL="$model"
+    ok "Модель: $MODEL; чип: $CHIP; app1: $APP1_ADDR; размер слота: $APP_SLOT_SIZE"
+}
+
+validate_file() {
+    "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" "$1" "$MODEL" "$2"
+}
+
+validate_connected_layout() {
+    local tmp
+    tmp="$(mktemp "${SCRIPT_DIR}/.partition.XXXXXX")" || return 1
+    if run_esptool --no-stub read_flash "$PARTITIONS_ADDR" 0x1000 "$tmp" && validate_file partitions "$tmp"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    rm -f "$tmp"
+    err "Разметка подключённого устройства не соответствует выбранному профилю."
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -293,10 +301,12 @@ check_device() {
 read_ota_status() {
     banner "Текущее OTA-состояние"
 
-    local tmp_otadata="${SCRIPT_DIR}/.x4_otadata_read.bin"
+    local tmp_otadata
+    tmp_otadata="$(mktemp "${SCRIPT_DIR}/.otadata-read.XXXXXX")" || return 1
+    validate_connected_layout || { rm -f "$tmp_otadata"; return 1; }
 
     info "Читаю otadata с 0x$(printf '%X' "$OTADATA_ADDR")..."
-    if ! run_esptool read_flash \
+    if ! run_esptool --no-stub read_flash \
         "0x$(printf '%X' "$OTADATA_ADDR")" "0x$(printf '%X' "$OTADATA_SIZE")" \
         "$tmp_otadata" 2>&1; then
         err "Ошибка чтения otadata."
@@ -305,33 +315,28 @@ read_ota_status() {
     fi
 
     # Парсинг otadata
-    "${PYTHON}" - "$tmp_otadata" <<'PYEOF'
+    "${PYTHON}" - "$tmp_otadata" "$APP1_ADDR" <<'PYEOF'
 import sys, struct
 
 path = sys.argv[1]
 with open(path, "rb") as f:
     data = f.read()
 
-# Сектор 0: первые 4096 байт
-sector0 = data[:0x1000]
-ota_seq = struct.unpack_from("<I", sector0, 0)[0]
-stored_crc = struct.unpack_from("<I", sector0, 28)[0]
-
-if ota_seq == 0xFFFFFFFF:
-    print("  OTA-состояние: не задано (otadata стёрта)")
-    sys.exit(0)
-
 import binascii
-seq_bytes = struct.pack("<I", ota_seq)
-expected_crc = binascii.crc32(seq_bytes, 0xFFFFFFFF) & 0xFFFFFFFF
-
-crc_ok = "OK" if stored_crc == expected_crc else "MISMATCH"
-slot = (ota_seq - 1) % 2
-
-print(f"  ota_seq:     0x{ota_seq:08X} ({ota_seq})")
-print(f"  CRC:         0x{stored_crc:08X} (expected 0x{expected_crc:08X}) [{crc_ok}]")
-print(f"  Активный слот: {slot} (app{slot} / ota_{slot})")
-print(f"  Адрес:       0x{0x10000 if slot == 0 else 0x650000:06X}")
+if len(data) != 0x2000:
+    raise SystemExit("Invalid otadata size")
+valid = []
+for offset in (0, 0x1000):
+    seq, state, crc = struct.unpack_from("<I20xII", data, offset)
+    expected = binascii.crc32(struct.pack("<I", seq), 0xFFFFFFFF) & 0xFFFFFFFF
+    if seq not in (0, 0xFFFFFFFF) and state not in (3, 4) and crc == expected:
+        valid.append(seq)
+if not valid:
+    print("  Нет действительной OTA-записи")
+else:
+    seq = max(valid)
+    slot = (seq - 1) % 2
+    print(f"  ota_seq: {seq}; активный слот: {slot}; адрес: 0x{(0x10000 if slot == 0 else int(sys.argv[2], 0)):06X}")
 PYEOF
 
     rm -f "$tmp_otadata"
@@ -345,6 +350,9 @@ flash_app_only() {
     local bin_path="${SCRIPT_DIR}/${bin_file}"
     local bin_size
 
+    validate_file app "$bin_path" || return 1
+    validate_connected_layout || return 1
+    ask_yn "Подтвердите совместимость прошивки с $MODEL" "n" || return 1
     bin_size="$(stat -c %s "$bin_path" 2>/dev/null || stat -f %z "$bin_path" 2>/dev/null)"
 
     if (( bin_size > APP_SLOT_SIZE )); then
@@ -364,11 +372,21 @@ flash_app_only() {
     fi
 
     echo ""
+    warn "Если выбран текущий активный слот, прерывание записи может помешать загрузке."
+    local activate="n"
+    local -a reset_args=()
+    if [[ "$CHIP" == "esp32s3" && "${XTEINK_S3_BOOT_MODE:-manual}" != "auto" ]]; then
+        reset_args=(--after no_reset)
+    fi
+    if ask_yn "Сделать слот ${slot} активным после успешной записи?" "y"; then
+        activate="y"
+        reset_args=(--after no_reset)
+    fi
     info "Запись ${bin_file} в слот ${slot} (0x$(printf '%X' "$addr"))..."
     info "Используется --no-stub для надёжности через USB CDC ACM."
     echo ""
 
-    if ! run_esptool --no-stub write_flash \
+    if ! run_esptool --no-stub "${reset_args[@]}" write_flash --flash_mode keep --flash_freq keep --flash_size keep \
         "0x$(printf '%X' "$addr")" "$bin_path" 2>&1; then
         err "Ошибка записи прошивки."
         return 1
@@ -377,64 +395,11 @@ flash_app_only() {
     ok "Прошивка записана в слот ${slot}."
 
     echo ""
-    if ask_yn "Сделать слот ${slot} активным?" "y"; then
-        set_active_slot "$slot"
+    if [[ "$activate" == "y" ]]; then
+        set_active_slot "$slot" no_reset confirmed || return 1
+    elif [[ "$CHIP" == "esp32s3" && "${XTEINK_S3_BOOT_MODE:-manual}" != "auto" ]]; then
+        info "Автоперезапуск не выполнялся. Переподключите USB и удерживайте Power для запуска."
     fi
-}
-
-# ---------------------------------------------------------------------------
-# Прошивка двух .bin файлов в разные слоты
-# ---------------------------------------------------------------------------
-flash_two_bins() {
-    local bin1="$1"
-    local bin2="$2"
-    local path1="${SCRIPT_DIR}/${bin1}"
-    local path2="${SCRIPT_DIR}/${bin2}"
-
-    for p in "$path1" "$path2"; do
-        local sz
-        sz="$(stat -c %s "$p" 2>/dev/null || stat -f %z "$p" 2>/dev/null)"
-        if (( sz > APP_SLOT_SIZE )); then
-            err "$(basename "$p") слишком большой: ${sz} bytes (лимит: ${APP_SLOT_SIZE})"
-            return 1
-        fi
-    done
-
-    echo ""
-    info "Первый файл: ${bin1}"
-    ask_slot "В какой слот прошить первый файл?"
-    local slot1="$REPLY"
-    local addr1
-    if [[ "$slot1" == "0" ]]; then addr1=$APP0_ADDR; else addr1=$APP1_ADDR; fi
-
-    echo ""
-    info "Запись ${bin1} в слот ${slot1}..."
-    if ! run_esptool --no-stub write_flash \
-        "0x$(printf '%X' "$addr1")" "$path1" 2>&1; then
-        err "Ошибка записи первого файла."
-        return 1
-    fi
-    ok "${bin1} -> слот ${slot1}"
-
-    echo ""
-    info "Второй файл: ${bin2}"
-    ask_slot "В какой слот прошить второй файл?"
-    local slot2="$REPLY"
-    local addr2
-    if [[ "$slot2" == "0" ]]; then addr2=$APP0_ADDR; else addr2=$APP1_ADDR; fi
-
-    echo ""
-    info "Запись ${bin2} в слот ${slot2}..."
-    if ! run_esptool --no-stub write_flash \
-        "0x$(printf '%X' "$addr2")" "$path2" 2>&1; then
-        err "Ошибка записи второго файла."
-        return 1
-    fi
-    ok "${bin2} -> слот ${slot2}"
-
-    echo ""
-    ask_slot "Какой слот сделать активным?"
-    set_active_slot "$REPLY"
 }
 
 # ---------------------------------------------------------------------------
@@ -460,30 +425,24 @@ full_flash() {
         fi
     done
 
+    validate_file app "$app_path" || return 1
+    validate_file bootloader "$bootloader_path" || return 1
+    validate_file partitions "$partitions_path" || return 1
+    ask_yn "Подтвердите полную запись для $MODEL" "n" || return 1
     ask_slot "Какой слот сделать активным после полной прошивки?"
     local active="$REPLY"
 
-    info "Генерирую otadata для слота ${active}..."
-    local tmp_otadata="${SCRIPT_DIR}/.x4_otadata_tmp.bin"
-    build_otadata "$active" "$tmp_otadata"
-
-    info "Полная прошивка: bootloader + partitions + otadata + app0 + app1"
-    info "Оба OTA-слота получат одну прошивку, чтобы не загрузился старый."
-    echo ""
-
-    # write_flash с несколькими адресами — одна команда для атомарности
-    if ! run_esptool --no-stub write_flash \
+    info "Полная прошивка: bootloader + partitions + app0 + app1; OTA последней."
+    info "Оба OTA-слота получат одну прошивку. Операция не атомарна."
+    if ! run_esptool --no-stub --after no_reset write_flash --flash_mode keep --flash_freq keep --flash_size keep \
         "0x$(printf '%X' "$BOOTLOADER_ADDR")" "$bootloader_path" \
         "0x$(printf '%X' "$PARTITIONS_ADDR")" "$partitions_path" \
-        "0x$(printf '%X' "$OTADATA_ADDR")" "$tmp_otadata" \
         "0x$(printf '%X' "$APP0_ADDR")" "$app_path" \
         "0x$(printf '%X' "$APP1_ADDR")" "$app_path" 2>&1; then
         err "Полная прошивка завершилась с ошибкой."
-        rm -f "$tmp_otadata"
         return 1
     fi
-
-    rm -f "$tmp_otadata"
+    set_active_slot "$active" no_reset confirmed || return 1
     ok "Полная прошивка завершена. Активный слот: ${active}."
 }
 
@@ -491,66 +450,57 @@ full_flash() {
 # Установка активного слота (запись otadata)
 # ---------------------------------------------------------------------------
 set_active_slot() {
-    local slot="$1"
-    local ota_seq=$(( slot + 1 ))
-
-    info "Подготовка otadata: slot=${slot}, ota_seq=${ota_seq}..."
-
-    local tmp_otadata="${SCRIPT_DIR}/.x4_otadata_tmp.bin"
-    build_otadata "$slot" "$tmp_otadata"
-
-    info "Стираю otadata..."
-    if ! run_esptool erase_region \
-        "0x$(printf '%X' "$OTADATA_ADDR")" \
-        "0x$(printf '%X' "$OTADATA_SIZE")" 2>&1; then
-        warn "erase_region не поддерживается, пробую erase_flash с адресом..."
+    local slot="$1" mode="${2:-default_reset}" confirmed="${3:-}"
+    if [[ "$confirmed" != "confirmed" ]]; then
+        ask_yn "Сделать слот $slot активным на $MODEL?" "n" || return 1
     fi
-
-    info "Записываю otadata..."
-    if ! run_esptool write_flash \
-        "0x$(printf '%X' "$OTADATA_ADDR")" "$tmp_otadata" 2>&1; then
-        err "Не удалось записать otadata."
-        rm -f "$tmp_otadata"
+    if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" switch "$PORT" "$BAUD" "$MODEL" "$slot" "$mode" "${XTEINK_S3_BOOT_MODE:-manual}"; then
+        err "Не удалось подтвердить переключение OTA."
         return 1
     fi
-
-    rm -f "$tmp_otadata"
-    ok "Активный слот: ${slot} (app${slot} / ota_${slot} / ota_seq=${ota_seq})"
+    ok "OTA: выбранный слот $slot проверен. Запуск прошивки не подтверждён."
 }
 
 # ---------------------------------------------------------------------------
 # Бэкап полной flash
 # ---------------------------------------------------------------------------
 backup_flash() {
-    local backup_path="${SCRIPT_DIR}/x4_backup_$(date +%Y%m%d_%H%M%S).bin"
+    local backup_path="${SCRIPT_DIR}/xteink_${MODEL}_backup_$(date +%Y%m%d_%H%M%S).bin"
 
     echo ""
-    echo -en "${YELLOW}Путь для бэкапа [${backup_path}]: ${RESET}"
+    echo -en "${YELLOW}Путь для бэкапа (.bin или .xtbackup) [${backup_path}]: ${RESET}"
     local ans
     read -r ans
     backup_path="${ans:-$backup_path}"
 
-    info "Читаю всю flash (16 MiB) через --no-stub..."
-    info "Это займёт ~30 минут при baud ${BAUD}."
-    echo ""
-
-    if ! run_esptool --no-stub read_flash \
-        "0x0" "0x1000000" "$backup_path" 2>&1; then
-        err "Ошибка чтения flash."
+    if [[ -e "$backup_path" ]]; then
+        err "Файл уже существует. Выберите новый путь."
         return 1
     fi
-
-    local fsize
-    fsize="$(stat -c %s "$backup_path" 2>/dev/null || stat -f %z "$backup_path" 2>/dev/null)"
-    ok "Бэкап сохранён: ${backup_path} (${fsize} bytes)"
-
-    info "SHA-256:"
-    run_root sha256sum "$backup_path" 2>/dev/null || \
-        "${PYTHON}" -c "
-import hashlib, sys
-h = hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest()
-print(f'  {h}  {sys.argv[1]}')
-" "$backup_path"
+    local tmp
+    tmp="$(mktemp "${backup_path}.partial.XXXXXX")" || return 1
+    chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+    info "Читаю всю flash (16 MiB) через --no-stub, затем проверяю MD5 через ROM."
+    if [[ "$backup_path" == *.xtbackup ]]; then
+        if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" backup-bound "$PORT" "$BAUD" "$MODEL" "$tmp"; then
+            err "Ошибка создания привязанного бэкапа."
+            rm -f "$tmp"
+            return 1
+        fi
+    elif ! run_esptool --no-stub --after no_reset read_flash 0x0 0x1000000 "$tmp" ||
+       ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" verify "$PORT" "$BAUD" "$CHIP" "$tmp"; then
+        err "Ошибка чтения или проверки; непроверенный файл не сохранён."
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ "$backup_path" != *.xtbackup ]] && ! validate_file full "$tmp"; then
+        warn "Сохранён сырой дамп для диагностики; обычное восстановление его отклонит."
+    fi
+    if [[ -e "$backup_path" ]] || ! mv -n "$tmp" "$backup_path" || [[ -e "$tmp" ]]; then
+        err "Не удалось сохранить файл. Проверенная копия: $tmp"
+        return 1
+    fi
+    ok "Проверенный бэкап сохранён: $backup_path Храните его приватно."
 }
 
 # ---------------------------------------------------------------------------
@@ -569,24 +519,33 @@ restore_flash() {
 
     local fsize
     fsize="$(stat -c %s "$backup_path" 2>/dev/null || stat -f %z "$backup_path" 2>/dev/null)"
-    if (( fsize != 16777216 )); then
-        warn "Размер бэкапа ${fsize} != 16777216 (16 MiB)."
-        if ! ask_yn "Продолжить?" "n"; then
+    if [[ "$fsize" == 16777296 ]]; then
+        ask_yn "Восстановить привязанный бэкап $MODEL? Будет проверен заводской идентификатор." "n" || return 1
+        if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" restore-bound "$PORT" "$BAUD" "$MODEL" "$backup_path" "${XTEINK_S3_BOOT_MODE:-manual}"; then
+            err "Восстановление не подтверждено."
             return 1
         fi
+        ok "Привязанный бэкап восстановлен и проверен."
+        return 0
     fi
+    validate_file full "$backup_path" || return 1
+    ask_yn "Восстановить ВСЮ flash $MODEL из проверенного бэкапа именно этого устройства?" "n" || return 1
 
     info "Восстановление всей flash из: $(basename "$backup_path")"
     info "Используется --no-stub для надёжности."
     echo ""
 
-    if ! run_esptool --no-stub write_flash \
+    if ! run_esptool --no-stub --after no_reset write_flash --flash_mode keep --flash_freq keep --flash_size keep \
         "0x0" "$backup_path" 2>&1; then
         err "Ошибка восстановления flash."
         return 1
     fi
 
-    ok "Flash восстановлена из бэкапа."
+    if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" verify "$PORT" "$BAUD" "$CHIP" "$backup_path"; then
+        err "Восстановление не подтверждено; не продолжайте запись."
+        return 1
+    fi
+    ok "Flash восстановлена и проверена. Перезагрузите устройство для выхода из ROM."
 }
 
 # ---------------------------------------------------------------------------
@@ -678,7 +637,7 @@ main_menu() {
             ;;
         0)
             info "Выход."
-            return 0
+            exit 0
             ;;
         *)
             warn "Неизвестный режим."
@@ -720,9 +679,9 @@ setup_deps() {
 # Точка входа
 # ===========================================================================
 main() {
-    banner "Xteink X4 Flasher (Android)"
+    banner "Xteink Flasher (Android)"
     info "Среда: Android 16 + Termux + root + USB-C OTG"
-    info "Устройство: Xteink X4 на ESP32-C3"
+    info "Устройства: X3, X4, X4 Classic, X4 Pro"
 
     # Быстрая установка зависимостей
     if [[ "${1:-}" == "--setup" ]]; then
@@ -754,7 +713,7 @@ main() {
     # Чтение текущего состояния
     read_ota_status
 
-    # Цикл меню
+    # Цикл меню: перепроверка выполняется между операциями.
     while true; do
         if main_menu; then
             echo ""
@@ -767,10 +726,16 @@ main() {
                 break
             fi
         fi
+        local old_model="$MODEL" old_chip="$CHIP"
+        detect_model || exit 1
+        if [[ "$MODEL" != "$old_model" || "$CHIP" != "$old_chip" ]]; then
+            err "Устройство изменилось; запустите скрипт заново."
+            exit 1
+        fi
     done
 
     echo ""
-    ok "Готово. Отключите X4 от USB."
+    ok "Готово. Отключите устройство от USB."
 }
 
 main "$@"

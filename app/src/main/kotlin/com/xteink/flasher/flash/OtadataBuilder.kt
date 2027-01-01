@@ -35,9 +35,34 @@ object OtadataBuilder {
         return output
     }
 
+    data class Update(val addressOffset: Int, val sequence: Long, val bytes: ByteArray)
+
+    /** Keep the newest valid sector untouched until its replacement has been written. */
+    fun planUpdate(data: ByteArray, slot: Int): Update {
+        require(data.size == FlashConfig.OTADATA_SIZE && slot in 0..1)
+        val entries = listOf(parseEntry(data), parseEntry(data.copyOfRange(0x1000, 0x1000 + ENTRY_SIZE)))
+        val current = entries.indices.filter { entries[it].activeSlot in 0..1 }
+            .maxByOrNull { entries[it].otaSeq }
+        var sequence = if (current == null) (slot + 1).toLong() else entries[current].otaSeq + 1
+        if ((sequence - 1) % 2 != slot.toLong()) sequence++
+        require(sequence < 0xFFFFFFFFL) { "OTA sequence exhausted; manual recovery of OTA metadata required" }
+        val bytes = ByteArray(0x1000) { 0xFF.toByte() }
+        writeUInt32(bytes, 0, sequence)
+        writeUInt32(bytes, 28, computeSeqCrc(sequence))
+        return Update(if (current == 0) 0x1000 else 0, sequence, bytes)
+    }
+
     fun parse(data: ByteArray): OtaStatus {
         require(data.size >= 32) { "Otadata must be at least 32 bytes" }
 
+        val first = parseEntry(data)
+        if (data.size < 0x1000 + ENTRY_SIZE) return first
+        val second = parseEntry(data.copyOfRange(0x1000, 0x1000 + ENTRY_SIZE))
+        return listOf(first, second).filter { it.activeSlot in 0..1 }.maxByOrNull { it.otaSeq }
+            ?: if (!first.isErased) first else second
+    }
+
+    private fun parseEntry(data: ByteArray): OtaStatus {
         val otaSeq = readUInt32(data, 0)
         val storedCrc = readUInt32(data, 28)
 
@@ -53,12 +78,14 @@ object OtadataBuilder {
         }
 
         val expectedCrc = computeSeqCrc(otaSeq)
+        val otaState = readUInt32(data, 24)
+        val valid = otaSeq != 0L && storedCrc == expectedCrc && otaState != 3L && otaState != 4L
         return OtaStatus(
             otaSeq = otaSeq,
             storedCrc = storedCrc,
             expectedCrc = expectedCrc,
             crcValid = storedCrc == expectedCrc,
-            activeSlot = ((otaSeq - 1L) % 2L).toInt(),
+            activeSlot = if (valid) ((otaSeq - 1L) % 2L).toInt() else -1,
             isErased = false
         )
     }

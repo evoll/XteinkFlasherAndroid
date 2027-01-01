@@ -6,9 +6,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.xteink.flasher.flash.FlashProfile
 
 @Composable
 fun SlotSelector(
+    profile: FlashProfile,
     selectedSlot: Int,
     onSlotSelected: (Int) -> Unit,
     modifier: Modifier = Modifier,
@@ -16,7 +18,7 @@ fun SlotSelector(
 ) {
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text("Slot:", style = MaterialTheme.typography.bodyMedium)
@@ -28,7 +30,7 @@ fun SlotSelector(
                 enabled = enabled
             )
             Text(
-                text = "app0 (0x10000)",
+                text = "app0 (0x${profile.slotAddress(0).toString(16).uppercase()})",
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.padding(end = 8.dp)
             )
@@ -41,7 +43,7 @@ fun SlotSelector(
                 enabled = enabled
             )
             Text(
-                text = "app1 (0x650000)",
+                text = "app1 (0x${profile.slotAddress(1).toString(16).uppercase()})",
                 style = MaterialTheme.typography.bodyMedium
             )
         }

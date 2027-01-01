@@ -25,12 +25,16 @@ class EspFlashWriter(private val executor: EspCommandExecutor) {
         progressCallback: ((written: Int, total: Int) -> Unit)? = null
     ) {
         val size = data.size
+        require(address >= 0 && address % 4096 == 0 && size > 0) { "Invalid write address/size" }
         val blocks = (size + blockSize - 1) / blockSize
+        require(address.toLong() + blocks.toLong() * blockSize <= com.xteink.flasher.flash.FlashConfig.FLASH_SIZE) { "Write exceeds flash boundary" }
 
         // FLASH_BEGIN
         val beginResponse = executor.executeCommand(
             EspCommand.CMD_FLASH_BEGIN,
-            EspCommand.buildFlashBeginPayload(size, blocks, blockSize, address)
+            EspCommand.buildFlashBeginPayload(size, blocks, blockSize, address),
+            // Same erase timeout scaling as esptool (30 seconds/MiB).
+            timeoutMs = maxOf(120_000, ((size.toLong() * 30_000 + 0xFFFFF) / 0x100000).toInt())
         )
         if (!beginResponse.success) {
             throw EspCommandExecutor.EspException(
@@ -68,21 +72,21 @@ class EspFlashWriter(private val executor: EspCommandExecutor) {
      * Finalize flash and optionally reboot the device.
      * @param reboot true to reboot (execute=0 means reboot, confusingly)
      */
-    fun flashEnd(reboot: Boolean = true) {
-        // execute=0 means reboot, execute=1 means stay in bootloader
+    fun flashEnd(reboot: Boolean = true): Boolean {
         val execute = if (reboot) 0 else 1
-        try {
-            val response = executor.executeCommand(
+        val response = try {
+            executor.executeCommand(
                 EspCommand.CMD_FLASH_END,
-                EspCommand.buildFlashEndPayload(execute, 0)
+                EspCommand.buildFlashEndPayload(execute)
             )
-            if (!response.success && !reboot) {
-                throw EspCommandExecutor.EspException("FLASH_END failed: error ${response.errorCode}")
-            }
         } catch (e: EspCommandExecutor.EspException) {
             if (!reboot) throw e
-            // Reboot can reset USB before the ROM response is fully delivered.
-            // Treat timeout/disconnect during reboot as success.
+            // USB may detach before the response, but this is not a confirmed reset.
+            return false
         }
+        if (!response.success) {
+            throw EspCommandExecutor.EspException("FLASH_END failed: error ${response.errorCode}")
+        }
+        return true
     }
 }

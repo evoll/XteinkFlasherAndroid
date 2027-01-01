@@ -2,8 +2,8 @@ package com.xteink.flasher.ui.screens
 
 import android.hardware.usb.UsbDevice
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
@@ -14,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.xteink.flasher.flash.FlashProfile
 import com.xteink.flasher.ui.viewmodel.ConnectionState
 import com.xteink.flasher.ui.viewmodel.ConnectionViewModel
 
@@ -31,7 +32,7 @@ fun ConnectionScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Xteink X4 Flasher") },
+                title = { Text("Xteink Flasher") },
                 actions = {
                     IconButton(onClick = onToggleTheme) {
                         Icon(
@@ -47,6 +48,7 @@ fun ConnectionScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -75,23 +77,62 @@ fun ConnectionScreen(
                 )
             ) {
                 Text(
-                    text = "1. Connect Xteink X4 via USB-C OTG\n" +
-                           "2. Select device and tap Connect\n" +
-                           "3. Bootloader entry is automatic (no buttons)",
+                    text = "1. Connect your Xteink reader via USB-C OTG\n" +
+                           "2. Select USB device (auto detect or manual model)\n" +
+                           "3. Exit USB Drive / file transfer mode; Connect requests permission, then enters ROM (no flash writes)",
                     modifier = Modifier.padding(16.dp),
                     style = MaterialTheme.typography.bodyMedium
                 )
             }
 
+            val canChooseModel = !state.isProbing && (!state.isConnected || state.detectedProfile == null)
+            var modelExpanded by remember { mutableStateOf(false) }
+            ExposedDropdownMenuBox(
+                expanded = modelExpanded,
+                onExpandedChange = { if (canChooseModel) modelExpanded = !modelExpanded }
+            ) {
+                OutlinedTextField(
+                    value = state.profile?.title ?: "Auto detect",
+                    onValueChange = {},
+                    readOnly = true,
+                    enabled = canChooseModel,
+                    label = { Text("Reader model") },
+                    trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = modelExpanded) },
+                    modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth()
+                )
+                ExposedDropdownMenu(expanded = modelExpanded, onDismissRequest = { modelExpanded = false }) {
+                    if (!state.isConnected) {
+                        DropdownMenuItem(text = { Text("Auto detect") }, onClick = {
+                            viewModel.selectProfile(null)
+                            modelExpanded = false
+                        })
+                    }
+                    FlashProfile.entries.filter { state.detectedChip == null || it.chip == state.detectedChip }.forEach { profile ->
+                        DropdownMenuItem(
+                            text = { Text("${profile.title} — ${profile.chip.displayName}") },
+                            onClick = {
+                                viewModel.selectProfile(profile)
+                                modelExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+            if (state.profile?.chip == com.xteink.flasher.flash.EspChip.S3) {
+                Text("Confirm firmware is for the exact reader model; auto detection uses I2C hardware and factory prefixes.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+
             var baudExpanded by remember { mutableStateOf(false) }
             ExposedDropdownMenuBox(
                 expanded = baudExpanded,
-                onExpandedChange = { baudExpanded = !baudExpanded }
+                onExpandedChange = { if (!state.isConnected && !state.isProbing) baudExpanded = !baudExpanded }
             ) {
                 OutlinedTextField(
                     value = state.baudRate.toString(),
                     onValueChange = {},
                     readOnly = true,
+                    enabled = !state.isConnected && !state.isProbing,
                     label = { Text("Baud rate") },
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = baudExpanded) },
                     modifier = Modifier
@@ -128,16 +169,15 @@ fun ConnectionScreen(
 
             if (state.devices.isEmpty()) {
                 Text(
-                    "No USB devices found",
+                    "No compatible USB serial port. Exit USB Drive mode, reconnect via OTG and refresh.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
-                LazyColumn(
-                    modifier = Modifier.weight(1f, fill = false),
+                Column(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    items(state.devices) { device ->
+                    state.devices.forEach { device ->
                         DeviceItem(
                             device = device,
                             isSelected = state.selectedDevice?.deviceName == device.deviceName,
@@ -156,8 +196,6 @@ fun ConnectionScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.weight(1f))
-
             // Action buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -166,7 +204,7 @@ fun ConnectionScreen(
                 OutlinedButton(
                     onClick = { viewModel.requestPermission() },
                     modifier = Modifier.weight(1f),
-                    enabled = state.selectedDevice != null && !state.isConnected
+                    enabled = state.selectedDevice != null && !state.isConnected && !state.isProbing
                 ) {
                     Text("Grant Permission")
                 }
@@ -178,9 +216,9 @@ fun ConnectionScreen(
                         }
                     },
                     modifier = Modifier.weight(1f),
-                    enabled = state.selectedDevice != null && !state.isConnected
+                    enabled = state.selectedDevice != null && !state.isConnected && !state.isProbing
                 ) {
-                    Text("Connect")
+                    Text(if (state.isProbing) "Connecting..." else "Connect")
                 }
             }
 
@@ -191,6 +229,7 @@ fun ConnectionScreen(
                 ) {
                     Button(
                         onClick = onConnected,
+                        enabled = state.profile != null,
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("Continue to Flasher")
