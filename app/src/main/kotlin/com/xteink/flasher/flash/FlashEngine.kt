@@ -32,6 +32,10 @@ class FlashEngine(
 
     fun prepareOperation() = cancellation.reset()
 
+    /** A failed/cancelled operation must never leave a reusable stale ROM session.
+     * Do not reset blindly after a partial destructive operation. */
+    fun closeFailedOperation() = device.closeConnection()
+
     fun cancel() {
         if (!cancellation.request()) logger.warn("Cancellation disabled after erase begins. Keep USB connected until verification finishes.")
     }
@@ -96,6 +100,16 @@ class FlashEngine(
         )
         logger.ok("Bootloader synced")
 
+        val chipProbe = bootloader.readChipMagic()
+        val detected = EspChip.fromMagic(chipProbe)
+            ?: throw FlashException("Unsupported chip probe: 0x${chipProbe.toString(16)}")
+        // esptool disables these watchdogs immediately after ROM connect,
+        // before any slow GPIO/I2C reads or time waiting on the UI.
+        if (detected == EspChip.S3) {
+            bootloader.requirePlainFlash(detected.imageId)
+            bootloader.prepareS3UsbWatchdogs()
+            logger.info("S3 ROM console: ${bootloader.s3RomConsole()}; USB watchdog preparation complete")
+        }
         if (baudRate != 115200) {
             logger.info("Changing baud rate to $baudRate...")
             bootloader.changeBaud(baudRate)
@@ -105,9 +119,6 @@ class FlashEngine(
             logger.ok("Baud rate: $baudRate")
         }
 
-        val chipProbe = bootloader.readChipMagic()
-        val detected = EspChip.fromMagic(chipProbe)
-            ?: throw FlashException("Unsupported chip probe: 0x${chipProbe.toString(16)}")
         device.romSessionReady = true
         return detected
     }
@@ -122,6 +133,9 @@ class FlashEngine(
                     bootloader.readRegister(ModelDetection.S3_USER_WORD0),
                     bootloader.readRegister(ModelDetection.S3_USER_WORD1)
                 )
+            } catch (e: EspCommandExecutor.EspException) {
+                device.closeConnection()
+                throw e
             } catch (_: Exception) {
                 logger.warn("Factory model prefix unavailable")
                 null
@@ -130,7 +144,10 @@ class FlashEngine(
         val hardware = try {
             HardwareProbe(bootloader::readRegister, bootloader::writeRegister).detect(chip)
         } catch (e: Exception) {
-            if (e.message?.startsWith("GPIO restore failed") == true) throw e
+            if (e is EspCommandExecutor.EspException || e.message?.startsWith("GPIO restore failed") == true) {
+                device.closeConnection()
+                throw e
+            }
             logger.warn("Hardware fingerprint unavailable: ${e.message}")
             ModelDetection.Hardware()
         }
@@ -153,7 +170,6 @@ class FlashEngine(
         flashWriter.blockSize = EspFlashWriter.ROM_BLOCK_SIZE
         progress(FlashProgress.Preparing)
         bootloader.requirePlainFlash(result.chip.imageId)
-        if (result.chip == EspChip.S3) bootloader.prepareS3UsbWatchdogs()
         bootloader.spiAttach()
         val id = bootloader.readFlashId()
         if (!FlashConfig.is16MiBJedec(id)) throw FlashException("Expected physical 16 MiB flash; JEDEC ID=0x${id.toString(16)}")
@@ -168,6 +184,7 @@ class FlashEngine(
     fun flashAppOnly(
         appData: ByteArray,
         slot: Int,
+        legacyS3Reset: Boolean = false,
         progress: (FlashProgress) -> Unit
     ) {
         checkCancelled()
@@ -199,7 +216,7 @@ class FlashEngine(
         verifyRegion(addr, appData, progress)
 
         writeOtadata(slot, progress, existing, update)
-        val reset = resetAfterOperation()
+        val reset = resetAfterOperation(legacyS3Reset)
 
         progress(FlashProgress.Complete(true, "App and OTA slot $slot verified. $reset"))
         logger.ok("Flash verified. Selected OTA slot: $slot; firmware startup not verified")
@@ -213,6 +230,7 @@ class FlashEngine(
         partitionsData: ByteArray,
         appData: ByteArray,
         activeSlot: Int,
+        legacyS3Reset: Boolean = false,
         progress: (FlashProgress) -> Unit
     ) {
         checkCancelled()
@@ -266,7 +284,7 @@ class FlashEngine(
         logger.ok("App written to slot 1 and verified")
 
         writeOtadata(activeSlot, progress, existing, update)
-        val reset = resetAfterOperation()
+        val reset = resetAfterOperation(legacyS3Reset)
 
         progress(FlashProgress.Complete(true, "Full flash and OTA slot $activeSlot verified. $reset"))
         logger.ok("Full flash complete")
@@ -275,7 +293,7 @@ class FlashEngine(
     /**
      * Mode 3: Switch active OTA slot without flashing.
      */
-    fun switchSlot(slot: Int, progress: (FlashProgress) -> Unit) {
+    fun switchSlot(slot: Int, legacyS3Reset: Boolean = false, progress: (FlashProgress) -> Unit) {
         checkCancelled()
         require(slot == 0 || slot == 1) { "Slot must be 0 or 1" }
 
@@ -289,7 +307,7 @@ class FlashEngine(
             readOtadata()
         }
         writeOtadata(slot, progress, existing, OtadataBuilder.planUpdate(existing, slot))
-        val reset = resetAfterOperation()
+        val reset = resetAfterOperation(legacyS3Reset)
 
         progress(FlashProgress.Complete(true, "OTA slot $slot selected and verified. $reset"))
         logger.ok("Selected OTA slot: $slot; firmware startup not verified")
@@ -430,19 +448,23 @@ class FlashEngine(
         FirmwareValidation.partitionTable(flashReader.readFlash(FlashConfig.PARTITIONS_ADDR, 0x1000), profile)
     }
 
-    private fun readOtadata() = flashReader.readFlash(FlashConfig.OTADATA_ADDR, FlashConfig.OTADATA_SIZE)
+    private fun readOtadata(): ByteArray {
+        val data = flashReader.readFlash(FlashConfig.OTADATA_ADDR, FlashConfig.OTADATA_SIZE)
+        // Detect a bad preflight read before any erase, not only after writing.
+        val expected = MessageDigest.getInstance("MD5").digest(data).joinToString("") { "%02x".format(it) }
+        if (bootloader.flashMd5(FlashConfig.OTADATA_ADDR, data.size) != expected)
+            throw EspCommandExecutor.EspException("OTA preflight MD5 mismatch")
+        return data
+    }
 
     /** Retry only transport failures during read-only preflight, on a fresh ROM session. */
-    private fun <T> readPreflight(progress: (FlashProgress) -> Unit, read: () -> T): T {
-        try { return read() }
-        catch (e: EspCommandExecutor.EspException) {
+    private fun <T> readPreflight(progress: (FlashProgress) -> Unit, read: () -> T): T =
+        ReadOnlyRetry.once(read) { e ->
             logger.warn("Preflight transport failed: ${e.message}; reconnecting once before any write")
             device.closeConnection()
             checkCancelled()
             connect(progress)
-            return read()
         }
-    }
 
     private fun writeOtadata(slot: Int, progress: (FlashProgress) -> Unit, existing: ByteArray, update: OtadataBuilder.Update) {
         checkCancelled()
@@ -469,27 +491,51 @@ class FlashEngine(
         return "%.1f s, %.1f KiB/s".format(seconds, kibPerSecond)
     }
 
-    private fun resetAfterOperation(): String {
+    /** Read-only disconnect must clear the S3 force-download latch too.
+     * If ROM is no longer verified, only close the stale descriptor. */
+    fun releaseReadOnlySession(chip: EspChip?) {
+        if (chip != null && device.isOpen() && device.romSessionReady)
+            resetAfterOperation(chip = chip, afterWrite = false)
+        else device.closeConnection()
+    }
+
+    private fun resetAfterOperation(legacyS3Reset: Boolean = false, chip: EspChip = profile.chip, afterWrite: Boolean = true): String {
         device.romSessionReady = false
         logger.info("Rebooting device...")
         var acknowledged = false
         RomConnectionFlow.reboot(
             request = {
                 try {
-                    if (profile.chip == EspChip.S3) {
-                        // Default native USB reset, as in esptool hard_reset.
-                        // A manually sampled low GPIO0 requires full system reset.
-                        if (bootloader.prepareS3Reset()) {
-                            logger.info("S3: SPI boot strapping high; requesting native USB RTS reset")
-                            acknowledged = device.resetDevice(200)
-                        } else {
-                            logger.info("S3: ROM boot strapping low; requesting RTC watchdog reset (release boot buttons)")
-                            acknowledged = bootloader.watchdogResetS3()
+                    if (chip == EspChip.S3) {
+                        // Compatibility path intentionally does not depend on extra ROM reads.
+                        val console = if (legacyS3Reset) -1 else bootloader.s3RomConsole()
+                        val strapHigh = if (legacyS3Reset) false else bootloader.s3SpiBootStrapHigh()
+                        if (!legacyS3Reset) logger.info("S3 reset: ROM console=$console; SPI boot strap high=$strapHigh")
+                        when (S3ResetPolicy.select(console, strapHigh, legacyS3Reset)) {
+                            S3ResetPolicy.Path.LEGACY_FLASH_END_RTS -> {
+                                // Explicit compatibility mode from 1.1.5; do not reopen
+                                // the port just to reset an already restarted reader.
+                                logger.info("S3 compatibility reset: FLASH_END + RTS (1.1.5)")
+                                val end = try { flashWriter.flashEnd(reboot = true) }
+                                    catch (e: Exception) { logger.warn("FLASH_END: ${e.message}"); false }
+                                val rts = try { device.resetDevice() } catch (_: Exception) { false }
+                                acknowledged = end || rts
+                            }
+                            S3ResetPolicy.Path.NATIVE_RTS -> {
+                                bootloader.clearS3ForceDownload()
+                                logger.info("S3 native RTS reset (no watchdog)")
+                                acknowledged = device.resetDevice(200)
+                            }
+                            S3ResetPolicy.Path.OTG_WATCHDOG -> {
+                                bootloader.clearS3ForceDownload()
+                                logger.info("S3 USB-OTG with low strap: watchdog reset; release boot buttons")
+                                acknowledged = bootloader.watchdogResetS3()
+                            }
                         }
                     } else {
                         // Preserve the established C3 reset sequence.
-                        acknowledged = flashWriter.flashEnd(reboot = true)
-                        try { device.resetDevice() } catch (_: Exception) {}
+                        if (afterWrite) acknowledged = flashWriter.flashEnd(reboot = true)
+                        try { if (device.resetDevice()) acknowledged = true } catch (_: Exception) {}
                     }
                 } catch (e: Exception) {
                     logger.warn("Reboot request not confirmed: ${e.message}")
@@ -502,7 +548,7 @@ class FlashEngine(
         )
         // E-ink may display the previous frame until the new app refreshes it.
         // Leave time for USB re-enumeration; next operation opens a fresh port.
-        Thread.sleep(2000)
+        if (afterWrite) Thread.sleep(2000)
         val message = if (acknowledged) "Reset requested; startup not verified."
             else "Reset unconfirmed. Hold Power to restart the reader if it has not started."
         logger.info(message)

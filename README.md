@@ -557,3 +557,10 @@ Root, `/dev/ttyACM0`, Termux и `su -c` не требуются.
 - A failed ROM metadata read can retry once on a fresh verified session **before any flash erase**. After writing the alternate OTA sector, verify both sectors with a ROM MD5 rather than another series of SPI_READ calls. Never retry a destructive write automatically.
 - Logs distinguish verified OTA selection from unverified firmware startup. If USB serial is missing, record the Android USB inventory (VID/PID, interface classes, permission) without serial numbers. A reader exposing only mass storage may still require manual ROM entry or a Power restart.
 - No changes to partition geometry, stored NVS or filesystem in app-only/switch operations. A real X4 Pro/Classic retest is required; no assertion that a third-party firmware's startup crash has been fixed.
+
+
+### 1.1.12 — historical reset regression audit
+
+The 1.1.5 hardware report showed connection and slot writes working, with manual restart still required in one direction. 1.1.6 replaced the S3 FLASH_END/RTS path with unconditional watchdog reset. 1.1.11 narrowed watchdog use but still used GPIO0 alone to select it. Upstream esptool chooses the special watchdog reset only for USB-OTG with low strap, not native USB Serial/JTAG. 1.1.12 follows that distinction, initializes USB watchdogs immediately after ROM identification before slow I2C probing, and records the actual ROM console and strap in the log. S3 has an explicitly selectable compatibility reset (FLASH_END + RTS as in 1.1.5) in the app flash/switch confirmation dialog for A/B hardware tests; do not enable by default. Failed operations release stale handles, without an extra reset after a partial write. OTA metadata is checked by ROM MD5 before and after the write; no changes to partition maps, app content, NVS or filesystems. Hardware retest required.
+
+Read-only disconnect now uses the same S3 force-download clearing and transport-aware reset rather than only toggling RTS; disconnect runs on the IO dispatcher. This is separate from the verified-write reset. The retry helper is covered by tests for transient failure, invalid geometry and the single-retry limit.

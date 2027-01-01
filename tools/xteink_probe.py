@@ -426,7 +426,8 @@ def reset_rom(esp, model):
             esp.write_reg(0x6000812C, 0, 1)
             if esp.read_reg(0x6000812C) & 1:
                 raise ValueError("USB force-download bit did not clear")
-            if esp.read_reg(0x60004038) & 8:
+            console = esp.read_reg(0x3FCEF14C) & 0xFF
+            if console != 3 or esp.read_reg(0x60004038) & 8:
                 esp.hard_reset()
             else:
                 esp.write_reg(0x600080B0, 0x50D83AA1)

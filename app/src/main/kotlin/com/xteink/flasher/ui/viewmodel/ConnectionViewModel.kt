@@ -111,6 +111,7 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
         _state.value = _state.value.copy(isProbing = true, statusText = "Opening USB connection...", error = null)
         viewModelScope.launch {
             var opened: CdcAcmDevice? = null
+            var identifiedChip: EspChip? = null
             try {
                 if (!usbManager.hasPermission(device)) {
                     _state.value = _state.value.copy(statusText = "Waiting for Android USB permission...")
@@ -139,6 +140,7 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
                         _state.value = _state.value.copy(statusText = status)
                     }
                 }
+                identifiedChip = result.chip
                 if (result.conflict) throw IllegalStateException("Conflicting hardware and factory identity")
                 if (chosen != null && (chosen.chip != result.chip ||
                             (result.profile != null && result.profile != chosen))) {
@@ -159,7 +161,7 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
                 )
             } catch (e: Exception) {
                 withContext(Dispatchers.IO + NonCancellable) {
-                    try { if (opened?.romSessionReady == true) opened?.resetDevice() } catch (_: Exception) {}
+                    try { opened?.let { FlashEngine(it, Logger(), baud).releaseReadOnlySession(identifiedChip) } } catch (_: Exception) {}
                     try { opened?.close() } catch (_: Exception) {}
                 }
                 _state.value = _state.value.copy(
@@ -174,17 +176,23 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun disconnect() {
-        if (_state.value.isProbing) return
-        _state.value.cdcDevice?.let {
-            try { if (it.romSessionReady) it.resetDevice() } catch (_: Exception) {}
-            it.close()
-        }
+        val current = _state.value
+        if (current.isProbing) return
         _state.value = ConnectionState(
-            devices = usbManager.getCdcDevices(),
-            selectedDevice = usbManager.getCdcDevices().singleOrNull(),
-            baudRate = _state.value.baudRate,
-            statusText = "Disconnected"
+            devices = usbManager.getCdcDevices(), baudRate = current.baudRate,
+            isProbing = true, statusText = "Closing USB session..."
         )
+        viewModelScope.launch {
+            withContext(Dispatchers.IO + NonCancellable) {
+                current.cdcDevice?.let {
+                    try { FlashEngine(it, Logger(), current.baudRate).releaseReadOnlySession(current.detectedChip) }
+                    catch (_: Exception) { it.close() }
+                }
+            }
+            val devices = usbManager.getCdcDevices()
+            _state.value = ConnectionState(devices = devices, selectedDevice = devices.singleOrNull(),
+                baudRate = current.baudRate, statusText = "Disconnected")
+        }
     }
 
     fun refreshDevices() {

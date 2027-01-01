@@ -5,8 +5,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.xteink.flasher.flash.EspChip
 import com.xteink.flasher.ui.components.LogViewer
 import com.xteink.flasher.ui.components.SlotSelector
 import com.xteink.flasher.ui.viewmodel.FlashUiState
@@ -20,6 +22,7 @@ fun SlotSwitchScreen(
     onBack: () -> Unit
 ) {
     var showConfirm by remember { mutableStateOf(false) }
+    var legacyS3Reset by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -65,7 +68,7 @@ fun SlotSwitchScreen(
             }
 
             Button(
-                onClick = { showConfirm = true },
+                onClick = { legacyS3Reset = false; showConfirm = true },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !state.isFlashing
             ) {
@@ -86,11 +89,19 @@ fun SlotSwitchScreen(
         AlertDialog(
             onDismissRequest = { showConfirm = false },
             title = { Text("Confirm Slot Switch") },
-            text = { Text("Switch active slot to app${state.selectedSlot}? A restart will be requested.") },
+            text = { Column {
+                Text("Switch active slot to app${state.selectedSlot}? A restart will be requested.")
+                if (state.profile.chip == EspChip.S3) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = legacyS3Reset, onCheckedChange = { legacyS3Reset = it })
+                        Text("Compatibility reset (1.1.5) — only if normal restart fails", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            } },
             confirmButton = {
                 TextButton(onClick = {
                     showConfirm = false
-                    viewModel.switchSlot()
+                    viewModel.switchSlot(legacyS3Reset)
                 }) {
                     Text("Switch")
                 }

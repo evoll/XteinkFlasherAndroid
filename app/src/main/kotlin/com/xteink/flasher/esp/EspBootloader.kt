@@ -57,7 +57,7 @@ class EspBootloader(private val executor: EspCommandExecutor) {
 
     /** esptool v4.8.1: USB Serial/JTAG core reset does not reset RTC watchdogs. */
     fun prepareS3UsbWatchdogs() {
-        if ((readRegister(0x3FCEF14C) and 0xFF) != 4L) return
+        if (s3RomConsole() != 4) return
         writeRegister(0x600080B0, 0x50D83AA1, -1)
         try { writeRegister(0x60008098, 0, -1) }
         finally { writeRegister(0x600080B0, 0, -1) }
@@ -66,13 +66,17 @@ class EspBootloader(private val executor: EspCommandExecutor) {
         finally { writeRegister(0x600080B8, 0, -1) }
     }
 
-    /** Clear forced USB download mode and inspect the latched boot strap. */
-    fun prepareS3Reset(): Boolean {
+    /** ROM console selector from esptool: 3=USB-OTG, 4=USB Serial/JTAG. */
+    fun s3RomConsole(): Int = (readRegister(0x3FCEF14C) and 0xFF).toInt()
+
+    /** Clear forced download mode while ROM is still responsive. */
+    fun clearS3ForceDownload() {
         writeRegister(0x6000812C, 0, 1)
         if ((readRegister(0x6000812C) and 1L) != 0L)
             throw BootloaderException("USB force-download bit did not clear")
-        return (readRegister(0x60004038) and 8L) != 0L
     }
+
+    fun s3SpiBootStrapHigh(): Boolean = (readRegister(0x60004038) and 8L) != 0L
 
     /** Full watchdog reset, reserved for manual ROM entry (latched GPIO0 low). */
     fun watchdogResetS3(): Boolean {

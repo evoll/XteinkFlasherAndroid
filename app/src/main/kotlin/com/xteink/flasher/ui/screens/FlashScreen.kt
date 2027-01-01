@@ -9,6 +9,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.xteink.flasher.ui.components.FilePickerButton
+import com.xteink.flasher.flash.EspChip
 import com.xteink.flasher.ui.components.LogViewer
 import com.xteink.flasher.ui.components.SlotSelector
 import com.xteink.flasher.ui.viewmodel.FlashUiState
@@ -24,6 +25,7 @@ fun FlashScreen(
     onBack: () -> Unit
 ) {
     var confirmFlash by remember { mutableStateOf(false) }
+    var legacyS3Reset by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -114,6 +116,7 @@ fun FlashScreen(
 
                 Button(
                     onClick = {
+                        legacyS3Reset = false
                         confirmFlash = true
                     },
                     modifier = Modifier.weight(1f),
@@ -146,11 +149,18 @@ fun FlashScreen(
         AlertDialog(
             onDismissRequest = { confirmFlash = false },
             title = { Text("Confirm firmware write") },
-            text = { Text("Target: ${state.profile.title}. Confirm the firmware is intended for this exact model. " +
-                if (isFullMode) "Recovery overwrites bootloader, partition table and both OTA slots." else "Selected slot: app${state.selectedSlot}. It will be activated after verification. Prefer the inactive slot; overwriting the running slot can prevent boot if interrupted.") },
+            text = { Column { Text("Target: ${state.profile.title}. Confirm the firmware is intended for this exact model. " +
+                if (isFullMode) "Recovery overwrites bootloader, partition table and both OTA slots." else "Selected slot: app${state.selectedSlot}. It will be activated after verification. Prefer the inactive slot; overwriting the running slot can prevent boot if interrupted.")
+                if (state.profile.chip == EspChip.S3) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = legacyS3Reset, onCheckedChange = { legacyS3Reset = it })
+                        Text("Compatibility reset (1.1.5) — only if normal restart fails", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            } },
             confirmButton = { TextButton(onClick = {
                 confirmFlash = false
-                if (isFullMode) viewModel.flashFull() else viewModel.flashAppOnly()
+                if (isFullMode) viewModel.flashFull(legacyS3Reset) else viewModel.flashAppOnly(legacyS3Reset)
             }) { Text("Flash") } },
             dismissButton = { TextButton(onClick = { confirmFlash = false }) { Text("Cancel") } }
         )
