@@ -184,7 +184,7 @@ class FlashEngine(
     fun flashAppOnly(
         appData: ByteArray,
         slot: Int,
-        legacyS3Reset: Boolean = false,
+        s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER,
         progress: (FlashProgress) -> Unit
     ) {
         checkCancelled()
@@ -216,7 +216,7 @@ class FlashEngine(
         verifyRegion(addr, appData, progress)
 
         writeOtadata(slot, progress, existing, update)
-        val reset = resetAfterOperation(legacyS3Reset)
+        val reset = resetAfterOperation(s3BootMode)
 
         progress(FlashProgress.Complete(true, "App and OTA slot $slot verified. $reset"))
         logger.ok("Flash verified. Selected OTA slot: $slot; firmware startup not verified")
@@ -230,7 +230,7 @@ class FlashEngine(
         partitionsData: ByteArray,
         appData: ByteArray,
         activeSlot: Int,
-        legacyS3Reset: Boolean = false,
+        s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER,
         progress: (FlashProgress) -> Unit
     ) {
         checkCancelled()
@@ -284,7 +284,7 @@ class FlashEngine(
         logger.ok("App written to slot 1 and verified")
 
         writeOtadata(activeSlot, progress, existing, update)
-        val reset = resetAfterOperation(legacyS3Reset)
+        val reset = resetAfterOperation(s3BootMode)
 
         progress(FlashProgress.Complete(true, "Full flash and OTA slot $activeSlot verified. $reset"))
         logger.ok("Full flash complete")
@@ -293,7 +293,7 @@ class FlashEngine(
     /**
      * Mode 3: Switch active OTA slot without flashing.
      */
-    fun switchSlot(slot: Int, legacyS3Reset: Boolean = false, progress: (FlashProgress) -> Unit) {
+    fun switchSlot(slot: Int, s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER, progress: (FlashProgress) -> Unit) {
         checkCancelled()
         require(slot == 0 || slot == 1) { "Slot must be 0 or 1" }
 
@@ -307,7 +307,7 @@ class FlashEngine(
             readOtadata()
         }
         writeOtadata(slot, progress, existing, OtadataBuilder.planUpdate(existing, slot))
-        val reset = resetAfterOperation(legacyS3Reset)
+        val reset = resetAfterOperation(s3BootMode)
 
         progress(FlashProgress.Complete(true, "OTA slot $slot selected and verified. $reset"))
         logger.ok("Selected OTA slot: $slot; firmware startup not verified")
@@ -495,13 +495,23 @@ class FlashEngine(
      * If ROM is no longer verified, only close the stale descriptor. */
     fun releaseReadOnlySession(chip: EspChip?) {
         if (chip != null && device.isOpen() && device.romSessionReady)
-            resetAfterOperation(chip = chip, afterWrite = false)
+            resetAfterOperation(S3BootMode.NATIVE_AUTO, chip = chip, afterWrite = false)
         else device.closeConnection()
     }
 
-    private fun resetAfterOperation(legacyS3Reset: Boolean = false, chip: EspChip = profile.chip, afterWrite: Boolean = true): String {
+    private fun resetAfterOperation(s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER, chip: EspChip = profile.chip, afterWrite: Boolean = true): String {
         device.romSessionReady = false
+        if (chip == EspChip.S3 && s3BootMode == S3BootMode.MANUAL_POWER) {
+            // CrossPoint web flasher deliberately skips X4 Pro hard reset.
+            // Keep the ROM available for another operation; let physical Power
+            // start firmware that requires a button-held boot.
+            device.closeConnection()
+            val message = "No automatic reset requested. Unplug/replug USB and hold Power to boot; or run another operation while ROM is available."
+            logger.info(message)
+            return message
+        }
         logger.info("Rebooting device...")
+        val legacyS3Reset = s3BootMode == S3BootMode.LEGACY_COMPATIBILITY
         var acknowledged = false
         RomConnectionFlow.reboot(
             request = {
@@ -511,7 +521,8 @@ class FlashEngine(
                         val console = if (legacyS3Reset) -1 else bootloader.s3RomConsole()
                         val strapHigh = if (legacyS3Reset) false else bootloader.s3SpiBootStrapHigh()
                         if (!legacyS3Reset) logger.info("S3 reset: ROM console=$console; SPI boot strap high=$strapHigh")
-                        when (S3ResetPolicy.select(console, strapHigh, legacyS3Reset)) {
+                        when (S3ResetPolicy.select(console, strapHigh, s3BootMode)) {
+                            S3ResetPolicy.Path.MANUAL_POWER -> error("Manual mode handled before reset")
                             S3ResetPolicy.Path.LEGACY_FLASH_END_RTS -> {
                                 // Explicit compatibility mode from 1.1.5; do not reopen
                                 // the port just to reset an already restarted reader.

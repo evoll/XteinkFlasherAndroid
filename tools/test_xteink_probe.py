@@ -1,11 +1,29 @@
 import unittest
 import struct
 import hashlib
-from xteink_probe import MODELS, classify, image, partitions, Probe, GPIO, validate, is_16mib_jedec, prepare_flash, ota_plan, valid_ota_entries, switch_connected, bound_encode, bound_decode, factory_identity
+from xteink_probe import MODELS, classify, image, partitions, Probe, GPIO, validate, is_16mib_jedec, prepare_flash, ota_plan, valid_ota_entries, switch_connected, bound_encode, bound_decode, factory_identity, reset_rom
 import tempfile
 from pathlib import Path
 
 class ProbeTests(unittest.TestCase):
+    def test_reset_policy_s3(self):
+        class Fake:
+            def __init__(self):
+                self.events = []
+            def read_reg(self, address):
+                self.events.append(("read", address))
+                return 4 if address == 0x3FCEF14C else 0
+            def write_reg(self, address, value, mask=None):
+                self.events.append(("write", address, value))
+            def hard_reset(self):
+                self.events.append(("hard_reset",))
+        dev = Fake()
+        reset_rom(dev, "X4_PRO")
+        self.assertEqual(dev.events, [])
+        reset_rom(dev, "X4_CLASSIC", "auto")
+        self.assertIn(("hard_reset",), dev.events)
+        self.assertFalse(any(x[0] == "write" and x[1] == 0x60008098 for x in dev.events))
+
     def test_classification(self):
         self.assertEqual(classify("esp32c3", scores=(2,3)), "X3")
         self.assertEqual(classify("esp32c3", scores=(0,0)), "X4")

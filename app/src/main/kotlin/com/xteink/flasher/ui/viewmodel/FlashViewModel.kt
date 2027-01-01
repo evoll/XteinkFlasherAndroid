@@ -9,6 +9,7 @@ import com.xteink.flasher.flash.FlashProfile
 import com.xteink.flasher.flash.FlashEngine
 import com.xteink.flasher.flash.FlashProgress
 import com.xteink.flasher.flash.OtadataBuilder
+import com.xteink.flasher.flash.S3BootMode
 import com.xteink.flasher.usb.CdcAcmDevice
 import com.xteink.flasher.usb.UsbSerialManager
 import com.xteink.flasher.util.FileUtils
@@ -135,7 +136,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         )
     }
 
-    fun flashAppOnly(legacyS3Reset: Boolean = false) {
+    fun flashAppOnly(s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER) {
         val eng = engine ?: return
         val uri = _uiState.value.appFileUri ?: return
         val slot = _uiState.value.selectedSlot
@@ -145,7 +146,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
             withContext(Dispatchers.IO) {
                 try {
                     val appData = readUriToBytes(uri, _uiState.value.profile.appSlotSize)
-                    eng.flashAppOnly(appData, slot, legacyS3Reset) { progress ->
+                    eng.flashAppOnly(appData, slot, s3BootMode) { progress ->
                         updateProgress(progress)
                     }
                 } catch (e: FlashEngine.FlashCancelledException) {
@@ -161,7 +162,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         }
     }
 
-    fun flashFull(legacyS3Reset: Boolean = false) {
+    fun flashFull(s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER) {
         val eng = engine ?: return
         val appUri = _uiState.value.appFileUri ?: return
         val blUri = _uiState.value.bootloaderUri ?: return
@@ -175,7 +176,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
                     val appData = readUriToBytes(appUri, _uiState.value.profile.appSlotSize)
                     val blData = readUriToBytes(blUri, com.xteink.flasher.flash.FlashConfig.PARTITIONS_ADDR)
                     val partData = readUriToBytes(partUri, 0x1000)
-                    eng.flashFull(blData, partData, appData, slot, legacyS3Reset) { progress ->
+                    eng.flashFull(blData, partData, appData, slot, s3BootMode) { progress ->
                         updateProgress(progress)
                     }
                 } catch (e: FlashEngine.FlashCancelledException) {
@@ -191,7 +192,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         }
     }
 
-    fun switchSlot(legacyS3Reset: Boolean = false) {
+    fun switchSlot(s3BootMode: S3BootMode = S3BootMode.MANUAL_POWER) {
         val eng = engine ?: return
         val slot = _uiState.value.selectedSlot
 
@@ -199,7 +200,7 @@ class FlashViewModel(private val application: Application) : AndroidViewModel(ap
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    eng.switchSlot(slot, legacyS3Reset) { progress -> updateProgress(progress) }
+                    eng.switchSlot(slot, s3BootMode) { progress -> updateProgress(progress) }
                 } catch (e: Exception) {
                     eng.closeFailedOperation()
                     updateProgress(FlashProgress.Error(e.message ?: "Unknown error", e))

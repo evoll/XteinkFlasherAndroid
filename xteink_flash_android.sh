@@ -375,6 +375,9 @@ flash_app_only() {
     warn "Если выбран текущий активный слот, прерывание записи может помешать загрузке."
     local activate="n"
     local -a reset_args=()
+    if [[ "$CHIP" == "esp32s3" && "${XTEINK_S3_BOOT_MODE:-manual}" != "auto" ]]; then
+        reset_args=(--after no_reset)
+    fi
     if ask_yn "Сделать слот ${slot} активным после успешной записи?" "y"; then
         activate="y"
         reset_args=(--after no_reset)
@@ -394,6 +397,8 @@ flash_app_only() {
     echo ""
     if [[ "$activate" == "y" ]]; then
         set_active_slot "$slot" no_reset confirmed || return 1
+    elif [[ "$CHIP" == "esp32s3" && "${XTEINK_S3_BOOT_MODE:-manual}" != "auto" ]]; then
+        info "Автоперезапуск не выполнялся. Переподключите USB и удерживайте Power для запуска."
     fi
 }
 
@@ -449,7 +454,7 @@ set_active_slot() {
     if [[ "$confirmed" != "confirmed" ]]; then
         ask_yn "Сделать слот $slot активным на $MODEL?" "n" || return 1
     fi
-    if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" switch "$PORT" "$BAUD" "$MODEL" "$slot" "$mode"; then
+    if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" switch "$PORT" "$BAUD" "$MODEL" "$slot" "$mode" "${XTEINK_S3_BOOT_MODE:-manual}"; then
         err "Не удалось подтвердить переключение OTA."
         return 1
     fi
@@ -516,7 +521,7 @@ restore_flash() {
     fsize="$(stat -c %s "$backup_path" 2>/dev/null || stat -f %z "$backup_path" 2>/dev/null)"
     if [[ "$fsize" == 16777296 ]]; then
         ask_yn "Восстановить привязанный бэкап $MODEL? Будет проверен заводской идентификатор." "n" || return 1
-        if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" restore-bound "$PORT" "$BAUD" "$MODEL" "$backup_path"; then
+        if ! run_root "${PYTHON}" "${SCRIPT_DIR}/tools/xteink_probe.py" restore-bound "$PORT" "$BAUD" "$MODEL" "$backup_path" "${XTEINK_S3_BOOT_MODE:-manual}"; then
             err "Восстановление не подтверждено."
             return 1
         fi

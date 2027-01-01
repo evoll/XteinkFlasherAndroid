@@ -420,7 +420,10 @@ def connect_model(port, baud, model, mode="default_reset"):
         raise
 
 
-def reset_rom(esp, model):
+def reset_rom(esp, model, boot_mode="manual"):
+    if MODELS[model][0] == "esp32s3" and boot_mode != "auto":
+        print("No automatic reset requested. Unplug/replug USB and hold Power to boot; or run another operation in ROM.")
+        return
     try:
         if MODELS[model][0] == "esp32s3":
             esp.write_reg(0x6000812C, 0, 1)
@@ -441,11 +444,11 @@ def reset_rom(esp, model):
         print("Reset not confirmed; manually restart if necessary:", exc, file=sys.stderr)
 
 
-def switch_rom(port, baud, model, slot, mode="default_reset"):
+def switch_rom(port, baud, model, slot, mode="default_reset", boot_mode="manual"):
     esp = connect_model(port, baud, model, mode)
     try:
         switch_connected(esp, model, int(slot))
-        reset_rom(esp, model)
+        reset_rom(esp, model, boot_mode)
     finally:
         esp._port.close()
 
@@ -509,7 +512,7 @@ def backup_bound(port, baud, model, path):
         esp._port.close()
 
 
-def restore_bound(port, baud, model, path):
+def restore_bound(port, baud, model, path, boot_mode="manual"):
     with open(path, "rb") as source:
         raw, identity = bound_decode(source.read(BOUND_SIZE+1), model)
     validate_full(raw, model)
@@ -518,7 +521,7 @@ def restore_bound(port, baud, model, path):
         if factory_identity(esp, model) != identity:
             raise ValueError("Backup belongs to a different physical reader")
         write_region(esp, 0, raw)
-        reset_rom(esp, model)
+        reset_rom(esp, model, boot_mode)
     finally:
         esp._port.close()
 
